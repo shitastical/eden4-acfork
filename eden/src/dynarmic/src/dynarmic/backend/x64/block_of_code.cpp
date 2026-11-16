@@ -267,6 +267,7 @@ bool BlockOfCode::HasHostFeature(HostFeature feature) const noexcept {
 void BlockOfCode::PreludeComplete() {
     prelude_complete = true;
     code_begin = getCurr();
+    ps4_reclaim_cursor = getCurr<const u8*>();
     ClearCache();
     DisableWriting();
 }
@@ -426,7 +427,37 @@ void BlockOfCode::ClearCache() {
     ps4_sampler_reset_blocks();
 #endif
     SetCodePtr(code_begin);
+#ifdef __OPENORBIS__
+    ps4_reclaim_cursor = getCurr<const u8*>();
+#endif
 }
+
+#ifdef __OPENORBIS__
+BlockOfCode::PS4ReclaimResult BlockOfCode::PS4Reclaim(size_t needed) {
+    const u8* const begin = reinterpret_cast<const u8*>(code_begin);
+    const u8* const end = &top_[maxSize_];
+    const u8* const current = getCurr<const u8*>();
+    if (current < end && static_cast<size_t>(end - current) >= needed) {
+        return {};
+    }
+    constexpr size_t chunk = 8u * 1024u * 1024u;
+    if (size_t(end - begin) <= chunk + needed) {
+        return {};  // no cold region small enough to make this worthwhile
+    }
+    if (ps4_reclaim_cursor < begin || size_t(end - ps4_reclaim_cursor) < chunk + needed) {
+        ps4_reclaim_cursor = begin;
+    }
+    const u8* const reclaimed = ps4_reclaim_cursor;
+    ps4_reclaim_cursor += chunk;
+    ++ps4_partial_reclaims;
+    LOG_INFO(Core, "PS4 JIT {}: partial reclaim {} KiB at {}, {} total",
+             static_cast<const void*>(getCode()), chunk / 1024,
+             static_cast<const void*>(reclaimed), ps4_partial_reclaims);
+    PS4EnsureWritable(reclaimed, chunk, chunk);
+    SetCodePtr(reclaimed);
+    return {reclaimed, chunk};
+}
+#endif
 
 size_t BlockOfCode::SpaceRemaining() const {
     ASSERT(prelude_complete);

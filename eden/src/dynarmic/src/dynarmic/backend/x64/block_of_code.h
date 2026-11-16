@@ -50,6 +50,13 @@ public:
     void PreludeComplete();
 
 #ifdef __OPENORBIS__
+    struct PS4ReclaimResult {
+        const u8* begin{};
+        size_t size{};
+    };
+    /// Reclaims a cold region at the current bump cursor instead of throwing away every block.
+    /// Returns the host range the caller must invalidate before emitting into it.
+    PS4ReclaimResult PS4Reclaim(size_t needed);
     /// PS4 statistics: time spent translating and optimizing one block.
     void PS4NoteCompile(uint64_t translate_ns, uint64_t optimize_ns) {
         ps4_translate_ns += translate_ns;
@@ -222,6 +229,8 @@ private:
     uint64_t ps4_translate_ns = 0;
     uint64_t ps4_optimize_ns = 0;
     uint64_t ps4_clears = 0;
+    uint64_t ps4_partial_reclaims = 0;
+    const u8* ps4_reclaim_cursor{};
 #endif
 
     void GenRunCode(std::function<void(BlockOfCode&)> rcp);
