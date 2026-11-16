@@ -258,24 +258,33 @@ std::vector<Option> g_options = {
      "Turn audio off to check whether a slow scene is waiting on the audio device.", "audio",
      {{"on", "On"}, {"off", "Off"}}},
     {"audio_buffer", "Audio buffer (frames)",
-     "Frames per device buffer; 0 uses the built-in 512 (10.67 ms). A light frame cannot land "
-     "tighter than one vsync plus one of these.", "audio",
-     {{"0", "Auto"}, {"256", "256"}, {"512", "512"}, {"1024", "1024"}}},
-    {"audio_ungated", "Audio ungated",
-     "Diagnostics: buffers are released on the tick instead of after the device drains them, so "
-     "the guest's audio thread never waits on the hardware. Crackle or latency means the guest "
-     "ran ahead of playback.", "audio",
+     "Frames per device buffer; 0 keeps 512 (10.67 ms). Smaller shortens the wait a speech frame "
+     "pays at double the output rate.", "audio",
+     {{"0", "Auto (512)"}, {"256", "256"}, {"512", "512"}, {"1024", "1024"}}},
+    {"skip_reverb", "Bypass audio reverb",
+     "Skip the HLE I3DL2 reverb (a plain copy instead). Frees DSP time; changes how the game "
+     "sounds.", "audio",
+     {{"0", "Off"}, {"1", "On"}}},
+    {"speed", "Emulation speed",
+     "100% keeps real time. Unlocked lets the guest run as fast as the console allows; higher "
+     "percentages speed up its clocks so a slow frame rate does not slow the game's logic.",
+     "advanced",
+     {{"100", "100%"}, {"auto", "Auto (match 30 fps)"}, {"0", "Unlocked"}, {"125", "125%"},
+      {"150", "150%"}, {"200", "200%"}, {"300", "300%"}}},
+    {"low_accuracy", "Low-accuracy JIT",
+     "Skip FPCR rounding switches and the JIT's IR verification pass. Stalls ACNH's loader; leave "
+     "off.", "advanced",
      {{"0", "Off"}, {"1", "On"}}},
     {"async_shaders", "Async shaders",
-     "On: draws whose pipeline is still compiling are skipped instead of frozen — fewer hitches, "
-     "possible brief missing geometry. Off blocks until built.", "advanced",
-     {{"0", "Off"}, {"1", "On"}}},
+     "Skip a draw whose pipeline is still compiling instead of blocking the frame. Removes "
+     "first-use shader hitches; may briefly show missing geometry.", "advanced",
+     {{"1", "On"}, {"0", "Off"}}},
     {"shader_workers", "Shader compile workers",
-     "Compile threads for runtime pipelines; 0 keeps the built-in default. On this 8-CPU console "
-     "4 keeps two cores free for the guest.", "advanced",
+     "Compile threads for runtime pipelines; 0 keeps the hardware default. Fewer cores leaves "
+     "more to the guest.", "advanced",
      {{"0", "Auto"}, {"1", "1"}, {"2", "2"}, {"4", "4"}, {"6", "6"}, {"7", "7"}}},
     {"jit_cache_mb", "JIT code cache (MiB)",
-     "Every core; 0 uses the built-in 128/128/48/16. A cache that is too small clears itself and "
+     "Every core; 0 uses the built-in 96/128/48/16. A cache that is too small clears itself and "
      "re-compiles everything, which shows up as multi-second stalls.", "advanced",
      {{"0", "Auto"}, {"64", "64"}, {"96", "96"}, {"128", "128"}, {"160", "160"}}},
     {"jit_cache_mb0", "JIT code cache, core 0 (MiB)",
@@ -349,11 +358,22 @@ void ApplyOptions() {
     // Audio output can be switched off to tell whether a slow scene is waiting on the audio
     // device (the guest's renderer still runs; nothing is played and nothing paces it).
     Settings::values.sink_id.SetValue(std::string_view{OptionValue("audio")} == "off"
-                                          ? Settings::AudioEngine::Null
-                                          : Settings::AudioEngine::Ps4);
+                                           ? Settings::AudioEngine::Null
+                                           : Settings::AudioEngine::Ps4);
     Common::PS4Diagnostics::audio_frames =
         static_cast<u32>(std::strtoul(OptionValue("audio_buffer"), nullptr, 10));
-    Common::PS4Diagnostics::audio_ungated = enabled("audio_ungated");
+    Common::PS4Diagnostics::skip_reverb = enabled("skip_reverb");
+    // In multicore the Conductor derives the guest's vsync period from these two: "Unlocked"
+    // removes the limit entirely, a percentage above 100 shortens the period so the guest's
+    // frame-based logic keeps advancing at real-time speed even when rendering cannot keep up.
+    const std::string_view speed = OptionValue("speed");
+    Common::PS4Diagnostics::auto_speed = speed == "auto";
+    Settings::values.use_speed_limit.SetValue(speed != "0");
+    if (speed != "0" && speed != "auto") {
+        Settings::values.speed_limit.SetValue(
+            static_cast<u16>(std::strtoul(std::string{speed}.c_str(), nullptr, 10)));
+    }
+    Common::PS4Diagnostics::low_accuracy = enabled("low_accuracy");
     Common::PS4Diagnostics::async_shaders = enabled("async_shaders");
     Common::PS4Diagnostics::shader_workers =
         static_cast<u32>(std::strtoul(OptionValue("shader_workers"), nullptr, 10));
@@ -581,7 +601,7 @@ void RunGame(const Game& game, OrbisFrontend::Controller& controller) {
     LOG_INFO(Frontend, "Launching {}", game.path);
     // Compile time of this frontend object: the only way a log can say which eboot produced it.
     // The options line alone cannot, since an option that does not exist yet is simply absent.
-    LOG_INFO(Frontend, "PS4 build: {}", Common::PS4Diagnostics::build_stamp.load());
+    LOG_INFO(Frontend, "PS4 build: {}", __DATE__ " " __TIME__);
     LOG_INFO(Frontend, "PS4 options: {}", OptionsSummary());
     Common::PS4Diagnostics::Reset();
     if (Common::PS4Diagnostics::profiler) {
@@ -699,6 +719,18 @@ void RunGame(const Game& game, OrbisFrontend::Controller& controller) {
                      Common::PS4Diagnostics::MemoryCallbackTotal());
             Common::PS4Diagnostics::LogDirectMemory("heartbeat");
             const auto perf = system.GetAndResetPerfStats();
+            if (Common::PS4Diagnostics::auto_speed.load() && perf.average_game_fps >= 12.0 &&
+                std::string_view{Common::PS4Diagnostics::stage.load()} == "waiting for guest display") {
+                // The guest advances its logic per presented frame, so at F fps it plays at F/30
+                // speed. Scaling its vsync period by 100/speed_limit lets it run at a steady 30
+                // game-frames per wall second even when rendering cannot keep up. Leave the loader
+                // alone: a large multiplier there made ACNH never reach the airport.
+                const auto target = std::clamp<u16>(
+                    static_cast<u16>(3000.0 / perf.average_game_fps + 0.5), 75, 300);
+                Settings::values.speed_limit.SetValue(target);
+                LOG_INFO(Frontend, "PS4 auto speed: {:.1f} fps -> {}%", perf.average_game_fps,
+                         target);
+            }
             // Per-frame split of the renderer's blocked time: display wait is the GPU plus VideoOut
             // latency, gpu idle is the unqueued-flip fallback. Whatever is left of the frame is the
             // guest's own work.
@@ -740,23 +772,6 @@ void RunGame(const Game& game, OrbisFrontend::Controller& controller) {
                         slot.count = 0;
                         slot.max_us = 0;
                     }
-                    // ...and by the guest thread that parked: a KReadableEvent total tells us the
-                    // wait class, this says whether the frame thread is the one doing it. The
-                    // question this answers: is the steady 44 ms frame the main thread inside the
-                    // audio handshake, or some other thread whose waiting is harmless.
-                    for (int i = 0; i < Common::PS4Diagnostics::kGuestThreadSlots; i++) {
-                        auto& slot = Common::PS4Diagnostics::guest_thread_waits[i];
-                        if (!slot.tid)
-                            continue;
-                        LOG_INFO(Frontend,
-                                 "PS4 guest waits:   {} tid={:#x} {} calls, {:.1f} ms total",
-                                 slot.name, static_cast<unsigned long long>(slot.tid), slot.count,
-                                 static_cast<double>(slot.us) / 1000.0);
-                        slot.tid = 0;
-                        slot.name[0] = '\0';
-                        slot.us = 0;
-                        slot.count = 0;
-                    }
                 }
             }
             // Guest atomics for the same window. Each one is a host call into the exclusive monitor
@@ -776,9 +791,8 @@ void RunGame(const Game& game, OrbisFrontend::Controller& controller) {
                      Common::PS4Diagnostics::block_reuse_proven.exchange(0),
                      Common::PS4Diagnostics::block_reuse_recompiled.exchange(0));
             // Pipelines built at runtime this window: a non-zero count with a long build here is
-            // shader compilation, which is the only hitch source that leaves no other trace. The
-            // skip count is how often the async path actually elided a draw whose pipeline wasn't
-            // ready — zero skips across runs means nothing reaches the rasterizer unbuilt.
+            // shader compilation, the one hitch source that leaves no other trace. Skips are draws
+            // the async path elided because their pipeline was not ready.
             LOG_INFO(Frontend,
                      "PS4 pipelines: {} built, {:.1f} ms total, {:.1f} ms longest, {} unbuilt-work skipped",
                      Common::PS4Diagnostics::pipeline_builds.exchange(0),
@@ -1309,9 +1323,6 @@ int main() {
     SetDefaults();
     Common::Log::Initialize();
     Common::Log::Start();
-    // Recorded here rather than where it is logged so every file this run writes can name the build,
-    // including a frame log the launcher's loading screen opens before a game is ever launched.
-    Common::PS4Diagnostics::build_stamp = __DATE__ " " __TIME__;
     LOG_INFO(Frontend, "eden4-acfork {} starting (Animal Crossing: New Horizons only)", Version);
     LOG_INFO(Frontend, "Host CPU: {}, AVX={}, AVX2={}, page size={}",
              Common::g_cpu_caps.cpu_string, Common::g_cpu_caps.avx,

@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <ctime>
 #include <memory>
 #include <array>
 #include <limits>
@@ -39,56 +38,29 @@ void HideLaunchScreen() {
 // the wall-clock time since the previous frame. This is the number the perf line averages every
 // 10 s, but per frame, so hitches and their first occurrence are visible offline. Buffered writes
 // (one flush per 120 frames) and a 8 MiB cap keep it cheap and bounded.
-//
-// The file holds exactly one session. Appending every launch together (what this did first) makes a
-// run's numbers unreadable: a later run's frames continue the previous file's index, so "the last N
-// lines" can be an hour old and a fix can be credited for someone else's frames. The previous
-// session is kept next to it, and the header names the build that wrote the file, so the numbers
-// and the binary can no longer be mismatched.
 void LogFrame(u64 frame) {
     static FILE* file = nullptr;
     static std::chrono::steady_clock::time_point previous{};
     static u64 pending = 0;
     if (!Common::PS4Diagnostics::framelog) return;
     if (file == nullptr) {
+        constexpr long Limit = 8 * 1024 * 1024;
         if (FILE* existing = fopen(Ps4Paths::FrameLog, "rb")) {
             fseek(existing, 0, SEEK_END);
             const long size = ftell(existing);
             fclose(existing);
-            if (size > 0) {
+            if (size > Limit) {
                 rename(Ps4Paths::FrameLog, "/data/ACNH/logs/frames.previous.log");
             }
         }
         file = fopen(Ps4Paths::FrameLog, "a");
         if (file == nullptr) return;
-        char started[32]{};
-        const std::time_t now = std::time(nullptr);
-        std::tm local{};
-        localtime_r(&now, &local);
-        strftime(started, sizeof(started), "%Y-%m-%d %H:%M:%S", &local);
-        fprintf(file, "# frame,gap_ms build=%s start=%s\n",
-                Common::PS4Diagnostics::build_stamp.load(), started);
+        fprintf(file, "# frame,gap_ms\n");
         fflush(file);
     }
     const auto now = std::chrono::steady_clock::now();
     if (previous != std::chrono::steady_clock::time_point{}) {
         const double gap = std::chrono::duration<double, std::milli>(now - previous).count();
-        // A hitch is only diagnosable if the log says what was going on when it happened. A frame
-        // that lands here is over three vsyncs, which is never pacing: log it with the counters that
-        // distinguish the causes we know about — a JIT cache clear (its own line, same timestamp), a
-        // blocked guest thread, or an audio handover — so the next run does not have to infer it.
-        if (gap >= 100.0) {
-            LOG_INFO(Render_Vulkan,
-                     "PS4 stall: {:.1f} ms at frame {}, stage={}, audio buffers={}, guest waits={} "
-                     "({:.0f} ms blocked in total), memory callbacks={}, pipelines built={}",
-                     gap, static_cast<unsigned long long>(frame),
-                     Common::PS4Diagnostics::stage.load(),
-                     Common::PS4Diagnostics::audio_buffers.load(),
-                     Common::PS4Diagnostics::guest_wait_count.load(),
-                     static_cast<double>(Common::PS4Diagnostics::guest_wait_us.load()) / 1000.0,
-                     Common::PS4Diagnostics::MemoryCallbackTotal(),
-                     Common::PS4Diagnostics::pipeline_builds.load());
-        }
         fprintf(file, "%llu,%.2f\n", static_cast<unsigned long long>(frame), gap);
         if (++pending >= 120) {
             fflush(file);

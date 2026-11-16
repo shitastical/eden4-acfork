@@ -6,7 +6,6 @@
 
 #ifdef __OPENORBIS__
 #include <chrono>
-#include <cstdio>
 #include "common/ps4_diagnostics.h"
 #endif
 #include "common/scope_exit.h"
@@ -111,19 +110,8 @@ Result WaitSynchronization(Core::System& system, int32_t* out_index, u64 user_ha
         const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
                                             std::chrono::steady_clock::now() - ps4_wait_start)
                                             .count());
-        const char* name = num_handles > 0 && objs[0] != nullptr ? objs[0]->GetTypeName() : "none";
-        Common::PS4Diagnostics::NoteGuestWait(us, name);
-        // Only waits that can move a frame are attributed to their thread. Thread *names* live in
-        // guest memory; that lookup is the only new code reachable in the 4.5 s launch-crash
-        // window, so it is out until the crash is understood. The id alone still says whether one
-        // thread owns the waiting.
-        if (us >= 2000) {
-            const auto& thread = GetCurrentThread(system.Kernel());
-            char file_as[32];
-            std::snprintf(file_as, sizeof(file_as), "tid=%llx",
-                          static_cast<unsigned long long>(thread.GetThreadId()));
-            Common::PS4Diagnostics::NoteGuestWaitThread(us, thread.GetThreadId(), file_as);
-        }
+        Common::PS4Diagnostics::NoteGuestWait(
+            us, num_handles > 0 && objs[0] != nullptr ? objs[0]->GetTypeName() : "none");
     }
 #endif
 

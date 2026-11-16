@@ -152,9 +152,9 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
 bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
                                 Tegra::MemoryManager& gpu_memory, Scheduler& scheduler,
                                 BufferCache& buffer_cache, TextureCache& texture_cache) {
-    // Async path: if the pipeline is still compiling on the worker, don't bind anything and don't
-    // block the frame — skip this dispatch and count it. Nothing was recorded yet, so the caller's
-    // early return leaves descriptor/buffer state untouched.
+    // Async path: the pipeline is still compiling on the worker. Skip this dispatch instead of
+    // blocking the frame; nothing has been recorded yet, so the caller's early return leaves
+    // descriptor and buffer state untouched.
     if (!is_built.load(std::memory_order_relaxed) && Common::PS4Diagnostics::async_shaders.load()) {
         Common::PS4Diagnostics::pipeline_skips.fetch_add(1, std::memory_order_relaxed);
         return false;

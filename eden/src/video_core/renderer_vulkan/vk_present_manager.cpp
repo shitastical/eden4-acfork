@@ -4,6 +4,10 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include "common/ps4_diagnostics.h"
 #include "common/settings.h"
 #include "common/thread.h"
 #include "core/frontend/emu_window.h"
@@ -27,6 +31,134 @@ constexpr u32 MAX_PRESENT_ATTEMPTS = 3;
 #ifdef HAS_LSFG
 static_assert(MAX_FRAMES_IN_FLIGHT <= LSFG_MAX_TARGETS);
 #endif
+
+// A small opaque OSD in the top-left: frames per second and game speed relative to ACNH's 30 Hz
+// target. It is drawn on the CPU into a host-visible buffer and copied over the present image with
+// no blending, so there is no extra render pass, shader or GPU sync point in the hot path.
+constexpr u32 OsdWidth = 272;
+constexpr u32 OsdHeight = 56;
+constexpr u32 OsdScale = 3;
+constexpr u32 OsdBuffers = 3;
+
+const u8* OsdGlyph(char c) {
+    static constexpr u8 digits[10][7] = {
+        {0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e}, // 0
+        {0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e}, // 1
+        {0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f}, // 2
+        {0x1e, 0x01, 0x01, 0x0e, 0x01, 0x01, 0x1e}, // 3
+        {0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02}, // 4
+        {0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e}, // 5
+        {0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e}, // 6
+        {0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, // 7
+        {0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e}, // 8
+        {0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c}, // 9
+    };
+    static constexpr u8 colon[7]{0, 0x0c, 0x0c, 0, 0x0c, 0x0c, 0};
+    static constexpr u8 dot[7]{0, 0, 0, 0, 0, 0x0c, 0x0c};
+    static constexpr u8 percent[7]{0x19, 0x1a, 0x02, 0x04, 0x08, 0x0b, 0x13};
+    static constexpr u8 f[7]{0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10};
+    static constexpr u8 p[7]{0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10};
+    static constexpr u8 s[7]{0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e};
+    static constexpr u8 d[7]{0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e};
+    static constexpr u8 blank[7]{};
+    if (c >= '0' && c <= '9') return digits[c - '0'];
+    switch (c) {
+    case ':': return colon;
+    case '.': return dot;
+    case '%': return percent;
+    case 'F': return f;
+    case 'P': return p;
+    case 'S': return s;
+    case 'D': return d;
+    default: return blank;
+    }
+}
+
+void OsdPixel(u8* pixels, u32 x, u32 y, u32 r, u32 g, u32 b, bool bgr) {
+    u8* pixel = pixels + (size_t(y) * OsdWidth + x) * 4;
+    pixel[0] = bgr ? b : r;
+    pixel[1] = g;
+    pixel[2] = bgr ? r : b;
+    pixel[3] = 255;
+}
+
+void OsdText(u8* pixels, const char* text, u32 x, u32 y, bool bgr) {
+    for (u32 i = 0; text[i] != '\0'; ++i) {
+        const u8* glyph = OsdGlyph(text[i]);
+        for (u32 row = 0; row < 7; ++row) {
+            if (glyph[row] == 0) continue;
+            for (u32 col = 0; col < 5; ++col) {
+                if ((glyph[row] & (1u << (4 - col))) == 0) continue;
+                for (u32 sy = 0; sy < OsdScale; ++sy)
+                    for (u32 sx = 0; sx < OsdScale; ++sx)
+                        OsdPixel(pixels, x + i * 6 * OsdScale + col * OsdScale + sx,
+                                 y + row * OsdScale + sy, 235, 245, 255, bgr);
+            }
+        }
+    }
+}
+
+} // Anonymous namespace
+
+struct Osd {
+    std::array<vk::Buffer, OsdBuffers> buffers;
+    std::array<u8*, OsdBuffers> mapped{};
+    std::chrono::steady_clock::time_point last{};
+    u32 frames{};
+    u32 next_buffer{};
+    float fps{};
+    bool ready{};
+
+    void Create(MemoryAllocator& allocator) {
+        const VkBufferCreateInfo info{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .size = OsdWidth * OsdHeight * 4,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = nullptr,
+        };
+        for (u32 i = 0; i < OsdBuffers; ++i) {
+            buffers[i] = allocator.CreateBuffer(info, MemoryUsage::Upload);
+            mapped[i] = buffers[i].Mapped().data();
+        }
+        last = std::chrono::steady_clock::now();
+        ready = true;
+    }
+
+    u32 Update(VkFormat format) {
+        const auto now = std::chrono::steady_clock::now();
+        if (++frames >= 15) {
+            const auto elapsed = std::chrono::duration<float>(now - last).count();
+            if (elapsed > 0.0f) fps = float(frames) / elapsed;
+            frames = 0;
+            last = now;
+        }
+        // Cycle one buffer per present; the matching VideoOut buffer is not reused until its flip
+        // has completed, so the GPU is never reading a buffer the CPU is about to overwrite.
+        const u32 index = next_buffer++ % OsdBuffers;
+        u8* pixels = mapped[index];
+        const bool bgr = format == VK_FORMAT_B8G8R8A8_UNORM;
+        for (u32 i = 0; i < OsdWidth * OsdHeight; ++i) {
+            pixels[i * 4 + 0] = bgr ? 26 : 16;
+            pixels[i * 4 + 1] = 20;
+            pixels[i * 4 + 2] = bgr ? 16 : 26;
+            pixels[i * 4 + 3] = 255;
+        }
+        char line[32];
+        std::snprintf(line, sizeof(line), "FPS:%.1f", double(fps));
+        OsdText(pixels, line, 6, 4, bgr);
+        const int speed = int(fps * 100.0f / 30.0f + 0.5f);
+        std::snprintf(line, sizeof(line), "SPD:%d%%", speed);
+        OsdText(pixels, line, 6, 28, bgr);
+        buffers[index].Flush();
+        return index;
+    }
+};
+
+namespace {
 
 bool CanStoreToFrame(const vk::PhysicalDevice& physical_device, VkFormat format) {
 #ifdef HAS_LSFG
@@ -138,6 +270,9 @@ PresentManager::PresentManager(const vk::Instance& instance_,
 #endif
 {
     SetImageCount();
+
+    osd = std::make_unique<Osd>();
+    osd->Create(memory_allocator);
 
     auto& dld = device.GetLogical();
     cmdpool = dld.CreateCommandPool({
@@ -547,6 +682,37 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
         cmdbuf.CopyImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                          MakeImageCopy(frame->width, frame->height, extent.width, extent.height));
+    }
+
+    // Copy the opaque OSD box over the top-left of the freshly blitted image.
+    if (osd && osd->ready && extent.width >= OsdWidth && extent.height >= OsdHeight) {
+        const u32 osd_index = osd->Update(swapchain.GetImageFormat());
+        const VkBufferMemoryBarrier osd_barrier{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = *osd->buffers[osd_index],
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, {}, {},
+                               {osd_barrier}, {});
+        const VkBufferImageCopy region{
+            .bufferOffset = 0,
+            .bufferRowLength = OsdWidth,
+            .bufferImageHeight = OsdHeight,
+            .imageSubresource{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                              .mipLevel = 0,
+                              .baseArrayLayer = 0,
+                              .layerCount = 1},
+            .imageOffset{.x = 0, .y = 0, .z = 0},
+            .imageExtent{.width = OsdWidth, .height = OsdHeight, .depth = 1},
+        };
+        cmdbuf.CopyBufferToImage(*osd->buffers[osd_index], image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 region);
     }
 
     cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, {},

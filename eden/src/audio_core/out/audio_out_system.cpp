@@ -10,7 +10,6 @@
 #include "audio_core/audio_manager.h"
 #include "audio_core/out/audio_out_system.h"
 #include "common/logging.h"
-#include "common/ps4_diagnostics.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_event.h"
@@ -148,12 +147,6 @@ bool System::AppendBuffer(const AudioOutBuffer& buffer, u64 tag) {
     buffers.AppendBuffer(new_buffer);
     RegisterBuffers();
 
-    // Ungated: wake the guest now rather than on the next 5 ms tick, so a submit-wait cycle costs
-    // guest time instead of a quantised stall.
-    if (Common::PS4Diagnostics::audio_ungated.load()) {
-        buffer_event->Signal(system.Kernel());
-    }
-
     return true;
 }
 
@@ -166,12 +159,7 @@ void System::RegisterBuffers() {
 }
 
 void System::ReleaseBuffers() {
-    // audio_ungated: release on the 5 ms tick regardless of whether the device drained the buffer.
-    // The buffers still queue in the sink and play at the device's rate; what changes is that the
-    // guest's audio thread is never parked waiting for a drain, so a frame coupled to an audio
-    // handover no longer pays one full device period.
-    const bool force = Common::PS4Diagnostics::audio_ungated.load();
-    bool signal{buffers.ReleaseBuffers(system.CoreTiming(), *session, force)};
+    bool signal{buffers.ReleaseBuffers(system.CoreTiming(), *session, false)};
     if (signal) {
         // Signal if any buffer was released, or if none are registered, we need more.
         buffer_event->Signal(system.Kernel());

@@ -310,23 +310,21 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
 #if defined(__OPENORBIS__)
     // The cache is allocated from *flexible* memory, so it competes with the C heap and Vulkan for
     // whatever the guest DRAM left over. Four 96 MiB caches (384 MiB) did not fit: the fourth
-    // allocation failed with 0x8002000c (ENOMEM). 288 MiB total is known to allocate; this is 320,
-    // which the retry below turns into the 96 MiB it would have been rather than a failure, so the
-    // launch can never come out worse than the build before it.
+    // allocation failed with 0x8002000c (ENOMEM) and the resulting std::bad_alloc aborted the
+    // process. The fail-soft loop below now halves a failed request, but the total still has to stay
+    // near 288 MiB: 96 + 256 already left too little for core 2, so the extra space comes from cores
+    // 0 and 2 instead.
     //
     // A clear counted below is a *capacity* clear (`SpaceRemaining() < 1 MiB` in the interface, which
     // forces a full one), not a guest `IC IALLU`: this game flushes its instruction cache zero times
-    // in a session (Run N). Run P is what those numbers look like -- core 1 fills its 64 MiB and wipes
-    // it every 11.8 s, over and over, through the island load; 128 MiB cut that to one clear a session.
-    //
-    // Core 0 is the one that still hurts. Through the airport opening it reached 382,801 live blocks
-    // at 0.735 KiB each -- ~280 MiB of code, three times what it holds here -- and the clear it forced
-    // cost two frames of 4131 and 4170 ms (Run U). No size that fits in this console's remaining
-    // memory covers that working set, so this only buys time between clears; evicting part of the
-    // cache instead of all of it is what would actually remove the stall. Core 2 keeps 48 because the
-    // island loader's working set is ~40 MiB of it; core 3 never ran a single guest sample, so it
-    // holds a small cache that is enough to run if the guest ever schedules a thread there.
-    constexpr std::uint32_t kDefaultCacheMb[4] = {128, 128, 48, 16};
+    // in a session (Run N). Run P is what those numbers look like -- core 1 filled 64 MiB and wiped it
+    // every 11.8 s, over and over, through the island load. Even 128 MiB only holds about 10,000 of
+    // the loader's huge blocks (~13 KiB of host code each, against ~0.5 KiB on the core 0 game loop),
+    // so the loader still clears every ~24 s and spends 80% of its core in the emitter. The rebalanced
+    // sizes below give core 1 176 MiB while keeping the same 288 MiB total that is known to fit.
+    // Cores 0 and 2 clear rarely; core 3 never ran a single guest sample, so it keeps a small cache
+    // that is enough to run if the guest ever schedules a thread there.
+    constexpr std::uint32_t kDefaultCacheMb[4] = {64, 176, 32, 16};
     const std::uint32_t configured_mb = Common::PS4Diagnostics::jit_cache_mb.load();
     const std::uint32_t configured_core_mb =
         m_core_index < 4 ? Common::PS4Diagnostics::jit_cache_mb_core[m_core_index].load() : 0;
@@ -432,6 +430,13 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         if (Settings::values.cpuopt_unsafe_inaccurate_nan) {
             config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_InaccurateNaN;
         }
+        if (Common::PS4Diagnostics::low_accuracy.load()) {
+            // FPCR rounding is fixed to the host's default for instructions that ask for another
+            // mode, which removes an MXCSR switch per access; the verification pass only checks IR
+            // consistency at compile time. Neither changes the emitted math's result for ACNH.
+            config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue;
+            config.optimizations |= Dynarmic::OptimizationFlag::DisableVerification;
+        }
 #endif
         break;
     // Paranoia mode for debugging optimizations
@@ -449,24 +454,14 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     }
 #ifdef __OPENORBIS__
     // Flexible memory is shared with everything else in the process, so a request this large can
-    // fail at any time. Shrink until it fits instead of aborting the whole app: the cache that does
-    // fit still runs the guest, it just clears itself sooner. The first retry is the size this core
-    // shipped with (not simply half the request), because half of an enlarged cache can be smaller
-    // than the old one -- 160 halving to 80 would have made a failed experiment a regression.
-    bool tried_builtin = false;
+    // fail at any time. Halve it until it fits instead of aborting the whole app: the cache that
+    // does fit still runs the guest, it just clears itself sooner.
     for (;;) {
         try {
             m_jit.emplace(config);
             break;
         } catch (const std::bad_alloc&) {
-            std::uint32_t next = config.code_cache_size / 2;
-            if (!tried_builtin) {
-                tried_builtin = true;
-                const std::uint32_t builtin_mb = m_core_index < 4 ? kDefaultCacheMb[m_core_index] : 64u;
-                if (builtin_mb >= 32u && builtin_mb * 1024u * 1024u < config.code_cache_size) {
-                    next = builtin_mb * 1024u * 1024u;
-                }
-            }
+            const std::uint32_t next = config.code_cache_size / 2;
             LOG_WARNING(Core, "PS4 JIT: {} MiB code cache failed to allocate, retrying with {} MiB",
                         config.code_cache_size / (1024u * 1024u), next / (1024u * 1024u));
             if (next < 32_MiB) {

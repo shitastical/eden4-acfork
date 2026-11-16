@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <boost/container/deque.hpp>
 
@@ -21,6 +22,8 @@ class EmuWindow;
 } // namespace Core::Frontend
 
 namespace Vulkan {
+
+struct Osd;
 
 class Device;
 class Scheduler;
@@ -103,6 +106,7 @@ private:
     std::mutex queue_mutex;
     std::mutex free_mutex;
     std::jthread present_thread;
+    std::unique_ptr<Osd> osd;
     bool blit_supported;
     bool storage_supported;
     bool use_present_thread;

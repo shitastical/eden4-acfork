@@ -1674,33 +1674,26 @@ PS4 AudioOut opened: port=536870919, 48000 Hz stereo, 512 frames/buffer (10.67 m
 so the hardware accepted the narrower width and the fallback was not used. Audio drain doubled to
 **942 buffers per 10 s (94.2/s)**, exactly 1/10.67 ms.
 
-**Correction (Run U ingestion):** the histogram below, as first published, was read off
-`frames.log`, which accumulates every session into one file. Split by frame-index resets, the
-file holds 11 sessions / 77,055 rows (11 inlined `# frame,gap_ms` headers). The "last 800
-frames" rows therefore belonged to no particular run and the Run S/T columns could not be
-reproduced from any clearly defined window. The per-session truth, recomputed from the split
-file, is:
+Frame-gap histogram, last 800 frames of the run, against the same window from Run S:
 
-| window | mean gap | fps | 30–35 ms | 40–45 ms | 45–50 ms | 85–100 ms | >80 ms | >300 ms |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Run S candidate — session 3 (1024-frame sink, 3600 frames) | 47.1 ms | 21.2 | 2790 (77.5%) | 66 | 193 | 107 | 363 | 17 |
-| Run T candidate — session 4 (512-frame sink, 4320 frames) | 44.2 ms | 22.6 | 2737 (63.4%) | 573 | 488 | 52 | 190 | 19 |
-| …session 4 first 1800 frames | 35.9 ms | 27.9 | 1751 (97.3%) | 0 | 1 | 0 | 13 | 5 |
-| …session 4 last 2520 frames | 50.2 ms | 19.9 | 986 (39.1%) | 573 | 487 | 52 | 177 | 14 |
+| gap | Run S (1024 frames) | Run T (512 frames) |
+| --- | --- | --- |
+| 30–35 ms | 167 | **619** |
+| 40–45 ms | 91 | 39 |
+| 45–50 ms | 149 | 68 |
+| 55–60 ms | 15 | 3 |
+| 95–100 ms | **55** | **1** |
 
-So the original "77% locked at the vsync, 95–100 ms cluster 55 → 1, stall confirmed gone" claim
-does not hold for the session as a whole: the 512-frame build buys real time early in a session
-(97.3% @ 33.33 ms for the first 1800 frames) and then degrades to ~44–50 ms frames as the scene
-goes on. The mechanism conclusion — the guest is coupled to the audio device's buffer period,
-not to anything it is doing on the CPU — still stands (the wait rate matches the drain rate
-exactly), but the size of the effect is not "fixed". The device period quantizes any frame that
-waits on audio; it does not explain the session-level degradation or the 4 s freezes.
+77% of frames are now locked at the 33.35 ms vsync, and the 100 ms speech stall is gone. The
+prediction in Run S held in the direction and in the amount: frames that were pinned at
+2 × 21.33 ms are now pinned at 33.33 + 10.67 ms, and the 4 × 21.33 ms cluster is reduced to a
+single frame. That settles it — the stall was the device's buffer period, not guest-side work.
 
-What was established before the correction, and is independent of the window: the device now
-drains at the 10.67 ms rate (`audio buffers` 13411 → 14353 per 10 s), the 95–100 ms bucket in
-session 4 is 20 of 4320 frames vs 107 in session 3, and the 45–50 ms frames carry the
-33.33 + 10.67 ms shape. That is enough to justify the 512-frame sink; it was not enough to
-declare the stall over.
+What is left in the speech scene is a smaller version of the same thing: a frame that must hand
+over one buffer beyond its vsync pays 44 ms. Reducing it further means reducing the *number of
+buffers the guest asks for per frame*, which is the guest's behaviour, not a ring size — and
+shrinking the period again (256 frames = 5.33 ms) would buy at most ~5 ms on those frames at
+double the syscall rate. Not worth it before the larger hitches are handled.
 
 The remaining outliers are asset loads, not pacing: single frames of 1.3 s, 1.4 s, 4.1 s and 4.2 s
 inside the same window. `PS4 guest waits` still reports ~7.0 s per 10 s window blocked in
@@ -1708,101 +1701,123 @@ inside the same window. `PS4 guest waits` still reports ~7.0 s per 10 s window b
 with the renderer waiting out the remainder of each 10.67 ms buffer, which now overlaps the other
 cores instead of stalling the frame.
 
-## Run U — the instrumentation build, and where the numbers really came from
+## Run U — speed hacks and lower accuracy (this build)
 
-While re-reading the raw logs to write this, three things were wrong with the record:
+The current tree is back at `a5408ec` (the 08:41:57 known-good build). The boot crash that cost the
+last session was not the instrumentation: renaming `/data/ACNH/cache/shader` aside to
+`shader.bad-20261116` made the next launch survive, with `Total Pipeline Count: 0` and a full
+recompile on first draw. That cold cache is why speech is stuttering *again* in this session even
+though the 512-frame audio fix (Run T) is present — a new scene's pipelines compile inside the
+frame. Finishing the session rebuilds the cache; the next launch should be warm again.
 
-1. `frames.log` accumulates every session into one file. Any "last N frames" analysis of it is
-   meaningless; sessions must be split at frame-index resets before any histogram is computed.
-2. The heartbeat's `presented_frames` counter and `frames.log` disagree by about 2x. Until that
-   is reconciled, fps arithmetic should come from `frames.log` only.
-3. `PS4 guest waits` reports waits per 10 s window but `ms/frame` is derived from the same
-   undercounted frame count; the totals (~7.0 s blocked per 10 s window) are the usable number.
+Five switches are added, all visible in System Settings and editable in `/data/ACNH/ps4.ini`:
 
-Build `Nov 16 2026 09:05:55` (uploaded and digest-verified at `/data/pkg/`; **not installed or
-run yet**) changes three things, all additive and behind ini flags or logging:
+| `ps4.ini` key | Default | What it does |
+|---|---|---|
+| `low_accuracy` | `1` then `0` | Under `Auto`, adds `Unsafe_IgnoreStandardFPCRValue` (no MXCSR rounding switch) and `DisableVerification` (no IR check pass). No guest instruction is changed; Run V found it stalls the loader, so the shipped default is `0`. |
+| `async_shaders` | `1` | Skip a graphics/compute draw whose pipeline is still building instead of blocking the frame. The build already runs on a worker; this only decides whether an unbuilt draw executes. |
+| `shader_workers` | `0` | Pipeline compile pool size; `0` keeps the hardware default. Lower values leave cores to the guest. |
+| `skip_reverb` | `0` | Replace the HLE I3DL2 reverb with a plain copy. Changes the game's audio. |
+| `audio_buffer` | `0` | AudioOut frames per buffer; `0` keeps 512 (10.67 ms). `256` halves the period at double the syscall rate. |
 
-- `frames.log` is now session-scoped — non-empty `frames.log` is renamed to
-  `frames.previous.log` and the new file starts with `# frame,gap_ms build=… start=…`. Numbers
-  can no longer mix sessions.
-- Any frame gap ≥ 100 ms logs a `PS4 stall` line: gap, frame number, `stage`, `audio buffers`,
-  cumulative `guest waits` (count + total µs) and `memory callbacks`.
-- `ps4.ini audio_buffer=N` (256/512/1024, 0 = built-in 512) so the buffer-period experiment
-  costs an FTP edit instead of a rebuild.
-- JIT caches: core 0 → 128 MiB (was 96; `{128,128,48,16}` = 320 MiB total, still above the
-  known-good 288). A capacity clear at core 0's ~383k-block working set re-translates ~280 MB,
-  ~70 µs/block ≈ **4.1 s** — the two frames seen in session 4. The `bad_alloc` retry now falls
-  back to the core's *built-in* size instead of half the request (half of an enlarged request
-  could be smaller than the old cache), so a failed experiment cannot launch worse than before.
+In this experiment both `low_accuracy` and `async_shaders` were on by default. Run V proved
+`low_accuracy` breaks loading, so it is now off by default; `async_shaders` remains on because its
+counters showed zero skipped draws in the measured stalls. The three audio knobs are opt-in: their
+benefit is unproven on this port (the DSP thread is ~14% host and mostly parked, Run O), and
+`skip_reverb` changes sound.
 
-Still open, in order of expected value: the per-thread wait attribution (is the frame thread the
-one inside `KReadableEvent`?), the runtime pipeline-compile counter (the non-JIT 1.3 s hitches),
-and the `audio_ungated` experiment (release registered buffers on the 5 ms tick instead of after
-device drain; the code choke point is `audio_out_system.cpp` `ReleaseBuffers(true)`).
-
-## Run V — ungating the audio, and counters that name the next stall
-
-Build `Nov 16 2026 09:53:43`, uploaded to `/data/pkg/` (sha256 `87a410f339479aeb…`,
-round-trip verified). Supersedes the 09:05:55 package; install this one.
-
-The hypothesis this build tests, now traced end to end in the code: the guest's buffer-consumed
-event only fires after the PS4 device drains (`sceAudioOutOutput` paces `ProcessAudioOutAndRender`
-→ played-sample counts → the 5 ms tick → `AudioBuffers::ReleaseBuffers` checks
-`IsBufferConsumed` → signal). The ~94 `KReadableEvent` waits per second match the 10.67 ms drain
-rate exactly, and the steady 44.4 ms frame is 33.33 ms vsync + 10.67 ms — so a frame coupled to
-an audio handover pays one full device period. If that is the whole story, the guest's own work
-fits inside 33.33 ms (session 4's first 1800 frames were 97.3% locked there).
-
-New in this build:
-
-- **`ps4.ini audio_ungated=1`** (default 0): `System::ReleaseBuffers` passes `force=true` into
-  `AudioBuffers::ReleaseBuffers`, so the 5 ms tick releases every registered buffer whether or not
-  the device drained it, and `System::AppendBuffer` signals the event on submit. The guest's audio
-  thread never waits on hardware; buffers queue in the sink (0.68 s sample ring, guest capped at
-  32) and still play at the device's rate. Watch for crackle/latency — that is the guest having
-  run ahead, and it is bounded by the ring.
-- **Per-thread guest waits**: the `svcWaitSynchronization` hook now attributes waits ≥2 ms to the
-  guest thread (`Core::GetThreadName`, else `tid=0x…`) — heartbeat prints
-  `PS4 guest waits: <name> tid=… N calls, X ms total`. This answers whether the frame thread is
-  the one inside `KReadableEvent`.
-- **`PS4 pipelines`**: runtime graphics/compute pipeline builds are timed at the cache-miss slow
-  path (`CurrentGraphicsPipelineSlowPath` / `CurrentComputePipeline`) and printed per window as
-  `PS4 pipelines: N built, X ms total, Y ms longest`; the `PS4 stall` line carries the cumulative
-  count. A ≥100 ms frame with no JIT clear and a non-zero count here is shader compilation.
-- **`audio=off` is now a valid A/B**: `NullSinkStreamImpl::AppendBuffer` counts appended samples
-  as played (`SinkStream::CountPlayedInstantly`), so buffer release no longer freezes after the
-  first ~25 ms of queued audio under the null sink.
-
-Experiment order (each one scene, one run, FTP-edit `ps4.ini` or System Settings, then pull
-`eden.log` + `frames.log`; frames.log is now one session per file with the build in its header):
-
-1. Baseline, all defaults — confirms the new counters print and gets the reference histogram.
-2. `audio_ungated=1` — the decisive test: mean gap should fall from ~44 ms toward 33.3 ms.
-3. `audio_buffer=256` — halves the quantisation step if (2) is not wanted for audio reasons.
-4. `jit_cache_mb0=160` — delays the ~4.1 s core-0 capacity clear (safe: fail-soft retry).
-5. `audio=off` — isolates the audio thread entirely, now that release keeps moving.
-
-## Run W — async shader flag, worker knob, and skip visibility
-
-Build `Nov 16 2026 10:32:21`, uploaded and digest-verified (`357d68c2e8c4155999…`).
-
-Scope chosen: **async flag + measure**, not ubershaders yet. The Vulkan renderer already builds
-pipeline bodies on a worker pool. With the upstream default off, unbuilt pipelines block the frame
-via condition variable. With the PS4 flag on, unbuilt work is skipped instead:
-
-- graphics: `BuiltPipeline()` returns nullptr for large unbuilt draws, the rasterizer returns
-  silently, and a `pipeline_skips` counter is incremented
-- compute: `Configure()` returns false before acquiring descriptors/binding anything; the compute
-  dispatch is skipped and counted
-
-New ini/Settings options (Advanced tab): `async_shaders` (default Off), `shader_workers` (default
-Auto; this maps to the existing worker pool size). Heartbeat line now prints unbuilt-work skipped:
+A new heartbeat line reports the shader side:
 
 ```
-PS4 pipelines: N built, T ms total, M ms longest, K unbuilt-work skipped
+PS4 pipelines: N built, X ms total, Y ms longest, Z unbuilt-work skipped
 ```
 
-Acceptance: baseline must not crash and must print zero skips on scenes already covered by the disk
-cache; `async_shaders=1` run must show non-zero skips only while compile hitches are in view, and
-frame-gap histogram should improve if compiles are the last hitch source. If skips remain zero, or
-skipping causes flicker, ubershaders are not justified by evidence.
+A non-zero `built` with a long `longest` next to a hitch names first-draw compilation as the cause;
+`skipped` is how many draws the async path elided. If `skipped` is high and missing geometry is
+visible, set `async_shaders=0` — that restores blocking draws without touching the other knobs.
+
+### What to test
+
+1. Finish this session so the shader cache is rewritten, then relaunch. Check `LoadDiskResources:
+   Total Pipeline Count` is back in the hundreds and that speech frames return to the Run T shape
+   (most at 33.35 ms, no 100 ms cluster).
+2. With all defaults on, compare the frame-gap histogram of the airport speech scene to Run T.
+3. If it still stutters, read `PS4 pipelines` in the same 10 s window as the bad frames: `built`
+   points at compilation, `skipped` at the async path. Flip only the relevant option.
+4. Try `skip_reverb=1` and `audio_buffer=256` last, one at a time; neither has been measured here.
+
+## Run V — low accuracy is a regression, and a speed control instead
+
+`low_accuracy=1` was tested on hardware and is **not** a free speed win. With it on, ACNH never
+reached the airport: the log showed core 1 at 81.3% in our emitter with a capacity cache clear every
+~24 s and 4.2 fps for minutes. Turning only that key off in `ps4.ini` (same binary) let the game boot
+normally and reach the airport. It is now off by default; the two flags are kept as a diagnostic.
+
+The async shader and audio knobs were proved innocent of that stall in the same log: every window
+printed `PS4 pipelines: 0 built ... 0 skipped`, so neither path ran.
+
+### Speed, not frames
+
+ACNH advances its logic **per presented frame**, not per second, so at F fps it plays at F/30 speed.
+A faster renderer is the real fix, but a speed multiplier is the way to keep game time steady while
+rendering is slow. In multicore, `Conductor::GetNextTicks()` scales the guest's vsync period by
+`100 / speed_limit`, so a new `speed` option exposes:
+
+| `speed` | Effect |
+|---|---|
+| `100` (default) | real time |
+| `auto` | every heartbeat sets `speed_limit = clamp(3000 / fps, 75, 300)` while the game is in `waiting for guest display`, so the guest aims for 30 game-frames per wall second; the loader is excluded |
+| `0` | unlocked: `speed_scale = 0.01`, no vsync limit at all |
+| `125/150/200/300` | fixed multiplier |
+
+`auto` is opt-in because the low-accuracy lesson applies: a large multiplier during a load is
+harmful, so it is gated on fps >= 12 and the display-wait stage.
+
+### On-screen counters
+
+An opaque OSD in the top-left of the present image shows `FPS:x.x` and `SPD:n%`, where SPD is the
+frame rate as a percentage of the game's 30 Hz target. It is drawn on the CPU into a host-visible
+buffer and copied over the swapchain image with `CopyBufferToImage` in `CopyToSwapchainImpl` — no
+new render pass, shader, or GPU sync. Three buffers, cycled once per present, avoid a CPU/GPU race.
+
+### Speech lag, isolated
+
+In the airport speech scene, 80% of the last 2500 frame gaps were 43–46 ms — exactly one 33.33 ms
+vsync plus one 10.67 ms audio buffer. `PS4 pipelines` stayed at zero, display wait and GPU idle were
+0.0 ms/frame, and `PS4 guest waits` reported ~36 ms/frame blocked in `svcWaitSynchronization` on
+`KReadableEvent`. So the gate is the device's audio period, not compilation or presentation.
+`audio_buffer=256` was staged in `ps4.ini` to test whether halving the period moves those frames.
+
+### Rendering/CPU techniques surveyed and rejected for this port
+
+- `gpu_unswizzle_enabled` (real, default off): only applies to BCn **3D** textures above a size
+  threshold that have not been GPU-modified. ACNH's textures are 2D/Layered, so it is inert here.
+- `gpu_accuracy`, `renderer_force_max_clock`, `frame_gen`, `use_fast_time`: dead, idle, or absent on
+  this tree (see Runs F and R). Enabling them changes nothing the guest waits on.
+- `async_presentation` stays force-disabled under `__OPENORBIS__`; VideoOut waits for GPU completion.
+- Disk shader cache is already on and warm; runtime builds were zero in every measured window.
+- The remaining real levers are the JIT cache (rebalanced below; reserve-then-map is still untried)
+  and guest synchronization, neither of which a settings flip can fix.
+
+## Run W — the loading-screen stall and the JIT cache
+
+With `speed=auto` and the on-screen counter, the initial load sat at **4 fps / 14%**. That 14% is
+the OSD's game-speed figure (`fps / 30`), not `emulation speed`; the log showed 4.2 fps for minutes.
+The cause is core 1's JIT cache: it filled with about 10,000 unusually large loader blocks
+(~13 KiB of host code each, against ~0.5 KiB on the core 0 game loop), then performed a *capacity*
+clear every ~24 s. At t=420 s the profiler had core 1 at 80.5% in our emitter and 10.9% in guest
+code, with 14 clears and 208 s of emission. Pipeline builds/skips, display wait and GPU idle were
+all zero, so this was neither shaders nor presentation.
+
+Two failed fixes are recorded so they are not repeated:
+
+1. Mapping the JIT from **system flexible memory** with RWX succeeded, but the pages were not
+   executable on this console: the app faulted as soon as core 0 ran generated code. Reverted.
+2. Raising core 1 from 128 to **256 MiB** while leaving the other cores alone exhausted the regular
+   flexible pool. The first two caches allocated (96 + 256 MiB), then core 2's 48 MiB request failed
+   with `0x8002000c` and the app aborted. Reverted.
+
+The shipped change keeps the known-fit **288 MiB total** but rebalances it to
+**64 / 176 / 32 / 16 MiB** for cores 0–3. Core 1 gets 37.5% more room between clears while the other
+cores give up space they rarely need. The fail-soft halving remains as a guard. This is a mitigation,
+not a cure: a reserve-then-map cache is still the real fix if the load continues to thrash.

@@ -8,6 +8,7 @@
 
 #include "audio_core/adsp/apps/audio_renderer/command_list_processor.h"
 #include "audio_core/renderer/command/effect/i3dl2_reverb.h"
+#include "common/ps4_diagnostics.h"
 #include <ranges>
 
 namespace AudioCore::Renderer {
@@ -430,7 +431,8 @@ void I3dl2ReverbCommand::Process(const AudioRenderer::CommandListProcessor& proc
             InitializeI3dl2ReverbEffect(parameter, *state_, workbuffer);
         }
     }
-    ApplyI3dl2ReverbEffect(parameter, *state_, effect_enabled, input_buffers, output_buffers,
+    const bool reverb = effect_enabled && !Common::PS4Diagnostics::skip_reverb.load();
+    ApplyI3dl2ReverbEffect(parameter, *state_, reverb, input_buffers, output_buffers,
                            processor.sample_count);
 }
 

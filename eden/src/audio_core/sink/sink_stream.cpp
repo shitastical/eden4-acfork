@@ -231,13 +231,6 @@ u64 SinkStream::GetExpectedPlayedSampleCount() {
     return std::min<u64>(exp_played_sample_count, max_played_sample_count) + TargetSampleCount * 5;
 }
 
-void SinkStream::CountPlayedInstantly(u64 frames) {
-    std::scoped_lock lk{sample_count_lock};
-    last_sample_count_update_time = system.CoreTiming().GetGlobalTimeNs();
-    min_played_sample_count = max_played_sample_count;
-    max_played_sample_count += frames;
-}
-
 void SinkStream::WaitFreeSpace(std::stop_token stop_token) {
     std::unique_lock lk{release_mutex};
 

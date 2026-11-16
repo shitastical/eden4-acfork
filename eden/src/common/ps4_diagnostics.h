@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
-#include <cstdio>
 #include <cstring>
 #include <vector>
 #include <sys/types.h>
@@ -34,27 +33,28 @@ inline std::atomic<u32> jit_cache_mb{0};
 inline std::atomic<u32> jit_cache_mb_core[4]{};
 // ps4.ini "framelog=1" (default): one line per presented frame in /data/ACNH/logs/frames.log.
 inline std::atomic<bool> framelog{true};
-// ps4.ini "audio_buffer=256": frames per AudioOut buffer; 0 keeps the built-in 512. The device
-// period is the quantisation of any frame that is waiting on audio, so 256 vs 512 vs 1024 changes
-// the gap a light frame lands on (33.33 ms + one period) without touching anything else. It exists
-// as a setting because that test used to cost a rebuild and an install.
+// ps4.ini "audio_buffer=N": frames per AudioOut buffer; 0 keeps the built-in 512 (10.67 ms). The
+// device period is the quantisation of a frame waiting on audio, so 256 halves it again at double
+// the output syscall rate.
 inline std::atomic<u32> audio_frames{0};
-// ps4.ini "async_shaders=1": on a graphics/compute pipeline cache miss, draw with the unbuilt
-// pipeline at all (skip the work) instead of blocking the frame on a condition variable.
-// ps4.ini "shader_workers=N": compile workers; 0 keeps the built-in default. Off by default:
-// skipping can flicker briefly and costs nothing the 433-pipeline disk cache doesn't already cover.
-inline std::atomic<bool> async_shaders{false};
+// ps4.ini "async_shaders=1": skip a draw whose graphics/compute pipeline is still building instead
+// of blocking the frame on it. The pipeline is compiled on a worker either way; this only decides
+// whether an unbuilt draw runs this frame.
+inline std::atomic<bool> async_shaders{true};
+// ps4.ini "shader_workers=N": pipeline compile workers; 0 keeps the hardware-derived default. A
+// smaller pool leaves more of the console's cores to the guest.
 inline std::atomic<u32> shader_workers{0};
-// ps4.ini "audio_ungated=1": release registered AudioOut buffers on the 5 ms tick instead of
-// waiting for the device to drain them, and signal the buffer event as soon as a buffer is
-// registered. The guest's audio thread then never blocks waiting for the hardware; buffers queue
-// in the sink (0.68 s of sample ring, the guest's own 32-buffer cap) and play at the device's
-// rate either way. This is the experiment that says whether the 44 ms frame is the guest waiting
-// on the audio period: if it is, frames should collapse to the 33.33 ms vsync with it on.
-inline std::atomic<bool> audio_ungated{false};
-// The compile stamp of the frontend, so anything else that writes a log file can name the build it
-// came from instead of carrying its own __DATE__ that a partial rebuild would leave stale.
-inline std::atomic<const char*> build_stamp{"unknown"};
+// ps4.ini "speed=auto": adjust speed_limit every heartbeat so the guest's frame-based logic keeps
+// advancing at 30 game-frames per wall second even when rendering is slower. Clamped, and skipped
+// while the game is still loading, where a large multiplier would be harmful.
+inline std::atomic<bool> auto_speed{false};
+// ps4.ini "low_accuracy=1": enable the remaining Dynarmic speed flags on top of Auto (ignore the
+// guest's standard FPCR rounding value and skip the IR verification pass). Proven to stall ACNH's
+// loader on hardware: the guest never reaches the airport with this on, so it is off by default.
+inline std::atomic<bool> low_accuracy{false};
+// ps4.ini "skip_reverb=0": replace the HLE I3DL2 reverb with a plain copy. ACNHRecomp measured the
+// reverb as ~20% of a core; off by default here because it changes the game's audio.
+inline std::atomic<bool> skip_reverb{false};
 // Guest memory accesses that left the JIT's inline page table walk (one 64-byte slot per core).
 inline u64 memory_callbacks[4][8]{};
 inline u64 MemoryCallbackTotal() {
@@ -93,16 +93,13 @@ inline std::atomic<u64> block_reuse_proven{};
 inline std::atomic<u64> block_reuse_recompiled{};
 inline std::atomic<u64> presented_frames{};
 inline std::atomic<const char*> stage{"waiting for guest display"};
-// Runtime pipeline builds on the render thread (vk_pipeline_cache.cpp): a cache miss that has to
-// compile Maxwell→SPIR-V and let RADV's ACO do its work costs a hitch right there. Counted per
-// window so a stall line with no JIT clear and a non-zero count here names shader compilation as
-// the cause instead of leaving it a guess.
+// Runtime pipeline builds on the render thread: a cache miss that compiles Maxwell->SPIR-V and
+// hands it to RADV is a hitch with no JIT clear to explain it. Counted per window so a stall line
+// with a non-zero build here names shader compilation as the cause.
 inline std::atomic<u64> pipeline_builds{};
 inline std::atomic<u64> pipeline_build_us{};
 inline std::atomic<u64> pipeline_build_max_us{};
-// Draws skipped because their pipeline was still compiling while async_shaders=1 (graphics only;
-// compute misses are counted on the compute path). This is what makes "async" observable: if this
-// stays zero across runs, runtime compiles are not reaching the rasterizer at all.
+// Draws skipped because async_shaders=1 and their pipeline was not built yet.
 inline std::atomic<u64> pipeline_skips{};
 inline void NotePipelineBuild(u64 us) {
     pipeline_builds.fetch_add(1, std::memory_order_relaxed);
@@ -163,48 +160,6 @@ inline void NoteGuestWait(u64 us, const char* name) {
     free_slot->us = us;
     free_slot->count = 1;
     free_slot->max_us = us;
-    guest_wait_lock.clear(std::memory_order_release);
-}
-// The same waits, keyed by *which guest thread* parked: the class slot says the wait was on a
-// KReadableEvent, this says whether it was the game's frame thread doing it (the question that
-// decides whether the audio period is the frame's gate). tid comes from KThread::GetThreadId and
-// name from Core::GetThreadName (guest memory); an unnamed thread is filed under tid=<hex>.
-constexpr int kGuestThreadSlots = 8;
-struct GuestThreadSlot {
-    u64 tid{};
-    char name[28]{};
-    u64 us{};
-    u64 count{};
-};
-inline GuestThreadSlot guest_thread_waits[kGuestThreadSlots]{};
-inline void NoteGuestWaitThread(u64 us, u64 tid, const char* name) {
-    while (guest_wait_lock.test_and_set(std::memory_order_acquire)) {
-    }
-    GuestThreadSlot* free_slot = nullptr;
-    for (int i = 0; i < kGuestThreadSlots; i++) {
-        GuestThreadSlot& slot = guest_thread_waits[i];
-        if (slot.tid == tid) {
-            slot.us += us;
-            slot.count++;
-            guest_wait_lock.clear(std::memory_order_release);
-            return;
-        }
-        if (!slot.tid && !free_slot) {
-            free_slot = &slot;
-        }
-    }
-    if (!free_slot) {
-        free_slot = &guest_thread_waits[0];
-        for (int i = 1; i < kGuestThreadSlots; i++) {
-            if (guest_thread_waits[i].us < free_slot->us) {
-                free_slot = &guest_thread_waits[i];
-            }
-        }
-    }
-    free_slot->tid = tid;
-    free_slot->us = us;
-    free_slot->count = 1;
-    std::snprintf(free_slot->name, sizeof(free_slot->name), "%s", name);
     guest_wait_lock.clear(std::memory_order_release);
 }
 

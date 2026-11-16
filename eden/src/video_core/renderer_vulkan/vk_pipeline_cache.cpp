@@ -355,13 +355,13 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
       texture_cache{texture_cache_}, shader_notify{shader_notify_},
       use_asynchronous_shaders{Settings::values.use_asynchronous_shaders.GetValue()},
       use_vulkan_pipeline_cache{Settings::values.use_vulkan_driver_pipeline_cache.GetValue()},
-      // ps4.ini shader_workers=N overrides the compile pool size; 0 keeps the hardware-derived
-      // default. A smaller pool frees cores for the guest on this 8-CPU console.
-      workers(Common::PS4Diagnostics::shader_workers.load() != 0
-                  ? static_cast<size_t>(Common::PS4Diagnostics::shader_workers.load())
-                  : (device.HasBrokenParallelShaderCompiling() ? 1ULL
-                                                               : GetTotalPipelineWorkers()),
-              "VkPipelineBuilder", {}, Common::ThreadPlacement::Background),
+       // ps4.ini shader_workers=N overrides the pool; 0 keeps the hardware-derived default. A
+       // smaller pool leaves cores free for the guest on this 8-CPU console.
+       workers(Common::PS4Diagnostics::shader_workers.load() != 0
+                   ? static_cast<size_t>(Common::PS4Diagnostics::shader_workers.load())
+                   : (device.HasBrokenParallelShaderCompiling() ? 1ULL
+                                                                : GetTotalPipelineWorkers()),
+               "VkPipelineBuilder", {}, Common::ThreadPlacement::Background),
       serialization_thread(1, "VkPipelineSerialization", {},
                            Common::ThreadPlacement::Background) {
     const auto& float_control{device.FloatControlProperties()};
@@ -780,8 +780,8 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
     const auto [pair, is_new]{graphics_cache.try_emplace(graphics_key)};
     auto& pipeline{pair->second};
     if (is_new) {
-        // A miss here means Maxwell→SPIR-V and the driver's ACO compile run on the render thread,
-        // in this frame. Counted so a hitch with no JIT clear names itself in the log.
+        // A miss means Maxwell->SPIR-V and RADV's ACO compile run on the render thread, in this
+        // frame. Counted so a hitch with no JIT clear names shader compilation as its cause.
         const auto build_start{std::chrono::steady_clock::now()};
         pipeline = CreateGraphicsPipeline();
         Common::PS4Diagnostics::NotePipelineBuild(
@@ -813,7 +813,7 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) const
     if (draw_state.index_buffer.count <= 6 || draw_state.vertex_buffer.count <= 6) {
         return pipeline;
     }
-    // Async path: the draw does not run this frame. Count it so skipping is observable.
+    // The draw does not run this frame; count it so skipping is observable in the log.
     Common::PS4Diagnostics::pipeline_skips.fetch_add(1, std::memory_order_relaxed);
     return nullptr;
 }
