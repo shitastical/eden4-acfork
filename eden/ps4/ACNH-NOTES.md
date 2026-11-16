@@ -1819,14 +1819,12 @@ Two failed fixes are recorded so they are not repeated:
 
 The shipped change keeps the known-fit **288 MiB total** but rebalances it to
 **64 / 176 / 32 / 16 MiB** for cores 0–3. Core 1 gets 37.5% more room between clears while the other
-cores give up space they rarely need. The fail-soft halving remains as a guard.
+cores give up space they rarely need. The fail-soft halving remains as a guard. This is a mitigation,
+not a cure: a reserve-then-map cache is still the real fix if the load continues to thrash.
 
-That rebalance only moved the bottleneck: with 64 MiB, core 0 then cleared every ~10 s and the loader
-settled at 16 fps / 63 ms frames (the OSD's 50%). A full clear is the wrong response to a working set
-larger than any cache that fits here, so Dynarmic now reclaims a cold **8 MiB** region at a time and
-invalidates only the blocks whose host code lies in it. The rest of the translations, their guest-code
-proofs and the patch sites into them survive; the return stack and fast-dispatch table are dropped so
-every transfer goes through the block lookup again. A full clear remains only as the fallback when no
-cold region is available. This change is built and packaged but, at the time of writing, the console
-log still shows the previous build (`Nov 16 2026 16:05:38`), so its effect is **not yet validated**.
-A reserve-then-map cache remains the longer-term fix.
+A third experiment tried to avoid full clears by reclaiming an 8 MiB cold region and invalidating only
+the blocks mapped to that host range. On hardware it executed one partial reclaim at 21 s, then never
+presented a frame: twelve consecutive heartbeats reported `game 0.0 fps`, and the log filled with
+`Unmapped Write32` errors. The change is reverted. Invalidating by host code range is not sufficient
+with this emitter; the remaining fix has to preserve every live transfer into the reused bytes or
+avoid overwriting them entirely.

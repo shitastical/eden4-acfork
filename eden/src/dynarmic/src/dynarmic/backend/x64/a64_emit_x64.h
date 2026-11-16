@@ -62,14 +62,10 @@ public:
     void PS4StripPatches();
     /// Restores the direct jumps into a kept block after it has been proved unchanged.
     void PS4Repatch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
-    /// Invalidates only the blocks whose host code lies in [begin, begin + size), so a partial
-    /// cache reclaim can reuse that region. Returns the descriptors that were dropped.
-    ::Common::unordered_set<IR::LocationDescriptor> PS4InvalidateCodeRange(u64 begin, size_t size);
     /// Number of blocks currently registered (for the PS4 run log).
     size_t PS4BlockCount() const {
         return block_descriptors.size();
     }
-    BlockRangeInformation<u64> ps4_code_ranges;
 #endif
 
 //protected:

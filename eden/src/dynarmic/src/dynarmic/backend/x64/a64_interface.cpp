@@ -34,9 +34,6 @@
 #include <cstdlib>
 extern "C" bool ps4_dump_block;
 #endif
-#ifdef __OPENORBIS__
-extern "C" void ps4_sampler_reset_blocks();
-#endif
 namespace Dynarmic::A64 {
 
 using namespace Backend::X64;
@@ -276,32 +273,12 @@ private:
         }
 
         constexpr size_t MINIMUM_REMAINING_CODESIZE = 1 * 1024 * 1024;
-        const bool cache_full = block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE;
-#ifdef __OPENORBIS__
-        bool reclaimed = false;
-        if (cache_full) {
-            // Evict one cold region instead of every translation: the loader's working set is far
-            // larger than any cache that fits in flexible memory, so a full clear throws away code
-            // the guest will need again on the next frame.
-            if (const auto region = block_of_code.PS4Reclaim(MINIMUM_REMAINING_CODESIZE);
-                region.size != 0) {
-                const auto dropped = emitter.PS4InvalidateCodeRange(
-                    reinterpret_cast<u64>(region.begin), region.size);
-                for (const auto& descriptor : dropped) {
-                    ps4_proofs.erase(descriptor);
-                }
-                jit_state.ResetRSB();
-                ps4_sampler_reset_blocks();
-                reclaimed = true;
-            }
-        }
-        if (cache_full && !reclaimed) {
-#else
-        if (cache_full) {
-#endif
+        if (block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE) {
+            // Immediately evacuate cache
             invalidate_entire_cache = true;
 #ifdef __OPENORBIS__
-            // No cold region was available: fall back to a real full clear.
+            // This one has to free the code cache for real: keeping the blocks here would leave no
+            // room to emit into. (A guest flush reaches this same handler without the flag.)
             ps4_force_full_clear = true;
 #endif
             PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);

@@ -181,9 +181,6 @@ finish_this_inst:
 
     auto bdesc = RegisterBlock(descriptor, entrypoint, size);
 #ifdef __OPENORBIS__
-    const u64 host_begin = reinterpret_cast<u64>(entrypoint);
-    ps4_code_ranges.AddRange(
-        boost::icl::discrete_interval<u64>::closed(host_begin, host_begin + size - 1), descriptor);
     ps4_jit_block_register(reinterpret_cast<uintptr_t>(entrypoint), static_cast<uint32_t>(size), descriptor.PC());
 #endif
     code.DisableWriting();
@@ -194,9 +191,6 @@ finish_this_inst:
 void A64EmitX64::ClearCache() {
     EmitX64::ClearCache();
     block_ranges.ClearCache();
-#ifdef __OPENORBIS__
-    ps4_code_ranges.ClearCache();
-#endif
     ClearFastDispatchTable();
     fastmem_patch_info.clear();
 }
@@ -206,15 +200,6 @@ void A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& rang
 }
 
 #ifdef __OPENORBIS__
-::Common::unordered_set<IR::LocationDescriptor> A64EmitX64::PS4InvalidateCodeRange(u64 begin, size_t size) {
-    boost::icl::interval_set<u64> ranges;
-    ranges.insert(boost::icl::discrete_interval<u64>::closed(begin, begin + size - 1));
-    auto descriptors = ps4_code_ranges.InvalidateRanges(ranges);
-    InvalidateBasicBlocks(descriptors);
-    ClearFastDispatchTable();
-    return descriptors;
-}
-
 void A64EmitX64::PS4StripPatches() {
     // A patched terminal is a direct jmp/mov-rcx into another block's entrypoint, and a fast
     // dispatch entry is a code pointer keyed by location descriptor; both bypass the block lookup,
