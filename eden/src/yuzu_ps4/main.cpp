@@ -257,6 +257,10 @@ std::vector<Option> g_options = {
     {"audio", "Audio output",
      "Turn audio off to check whether a slow scene is waiting on the audio device.", "audio",
      {{"on", "On"}, {"off", "Off"}}},
+    {"audio_buffer", "Audio buffer (frames)",
+     "Frames per device buffer; 0 uses the built-in 512 (10.67 ms). A light frame cannot land "
+     "tighter than one vsync plus one of these.", "audio",
+     {{"0", "Auto"}, {"256", "256"}, {"512", "512"}, {"1024", "1024"}}},
     {"jit_cache_mb", "JIT code cache (MiB)",
      "Every core; 0 uses the built-in 96/128/48/16. A cache that is too small clears itself and "
      "re-compiles everything, which shows up as multi-second stalls.", "advanced",
@@ -334,6 +338,8 @@ void ApplyOptions() {
     Settings::values.sink_id.SetValue(std::string_view{OptionValue("audio")} == "off"
                                           ? Settings::AudioEngine::Null
                                           : Settings::AudioEngine::Ps4);
+    Common::PS4Diagnostics::audio_frames =
+        static_cast<u32>(std::strtoul(OptionValue("audio_buffer"), nullptr, 10));
     Common::PS4Diagnostics::jit_cache_mb = static_cast<u32>(std::strtoul(OptionValue("jit_cache_mb"), nullptr, 10));
     for (size_t core = 0; core < 4; core++) {
         Common::PS4Diagnostics::jit_cache_mb_core[core] = static_cast<u32>(std::strtoul(
@@ -558,7 +564,7 @@ void RunGame(const Game& game, OrbisFrontend::Controller& controller) {
     LOG_INFO(Frontend, "Launching {}", game.path);
     // Compile time of this frontend object: the only way a log can say which eboot produced it.
     // The options line alone cannot, since an option that does not exist yet is simply absent.
-    LOG_INFO(Frontend, "PS4 build: {}", __DATE__ " " __TIME__);
+    LOG_INFO(Frontend, "PS4 build: {}", Common::PS4Diagnostics::build_stamp.load());
     LOG_INFO(Frontend, "PS4 options: {}", OptionsSummary());
     Common::PS4Diagnostics::Reset();
     if (Common::PS4Diagnostics::profiler) {
@@ -1257,6 +1263,9 @@ int main() {
     SetDefaults();
     Common::Log::Initialize();
     Common::Log::Start();
+    // Recorded here rather than where it is logged so every file this run writes can name the build,
+    // including a frame log the launcher's loading screen opens before a game is ever launched.
+    Common::PS4Diagnostics::build_stamp = __DATE__ " " __TIME__;
     LOG_INFO(Frontend, "eden4-acfork {} starting (Animal Crossing: New Horizons only)", Version);
     LOG_INFO(Frontend, "Host CPU: {}, AVX={}, AVX2={}, page size={}",
              Common::g_cpu_caps.cpu_string, Common::g_cpu_caps.avx,

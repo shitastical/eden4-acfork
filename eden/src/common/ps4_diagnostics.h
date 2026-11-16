@@ -33,6 +33,14 @@ inline std::atomic<u32> jit_cache_mb{0};
 inline std::atomic<u32> jit_cache_mb_core[4]{};
 // ps4.ini "framelog=1" (default): one line per presented frame in /data/ACNH/logs/frames.log.
 inline std::atomic<bool> framelog{true};
+// ps4.ini "audio_buffer=256": frames per AudioOut buffer; 0 keeps the built-in 512. The device
+// period is the quantisation of any frame that is waiting on audio, so 256 vs 512 vs 1024 changes
+// the gap a light frame lands on (33.33 ms + one period) without touching anything else. It exists
+// as a setting because that test used to cost a rebuild and an install.
+inline std::atomic<u32> audio_frames{0};
+// The compile stamp of the frontend, so anything else that writes a log file can name the build it
+// came from instead of carrying its own __DATE__ that a partial rebuild would leave stale.
+inline std::atomic<const char*> build_stamp{"unknown"};
 // Guest memory accesses that left the JIT's inline page table walk (one 64-byte slot per core).
 inline u64 memory_callbacks[4][8]{};
 inline u64 MemoryCallbackTotal() {

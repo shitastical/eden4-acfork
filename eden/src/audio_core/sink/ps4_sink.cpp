@@ -24,6 +24,16 @@ namespace {
 constexpr u32 kPreferredFramesPerBuffer = 512;
 constexpr u32 kFallbackFramesPerBuffer = 1024;
 constexpr u32 kQueueBuffers = 8;
+// ps4.ini audio_buffer=N: the width to ask for first. Clamped to the fallback width because the
+// output loop's buffers are sized by it; an unsupported value is rejected by the device and the
+// fallback below still opens the port.
+inline u32 RequestedFramesPerBuffer() {
+    const u32 configured = Common::PS4Diagnostics::audio_frames.load();
+    if (configured == 0) {
+        return kPreferredFramesPerBuffer;
+    }
+    return std::min(configured, kFallbackFramesPerBuffer);
+}
 class PS4SinkStream final : public SinkStream {
 public:
     PS4SinkStream(Core::System& system_, u32 channels, StreamType type_)
@@ -31,13 +41,14 @@ public:
         system_channels = channels;
         device_channels = 2;
         if (type != StreamType::In) {
-            port = sceAudioOutOpen(0xff, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0, kPreferredFramesPerBuffer,
+            const u32 requested = RequestedFramesPerBuffer();
+            port = sceAudioOutOpen(0xff, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0, requested,
                 TargetSampleRate, ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
             if (port >= 0) {
-                frames_per_buffer = kPreferredFramesPerBuffer;
+                frames_per_buffer = requested;
             } else {
                 LOG_WARNING(Audio_Sink, "PS4 AudioOut rejected {} frames ({:#x}), retrying with {}",
-                            kPreferredFramesPerBuffer, u32(port), kFallbackFramesPerBuffer);
+                            requested, u32(port), kFallbackFramesPerBuffer);
                 port = sceAudioOutOpen(0xff, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0,
                     kFallbackFramesPerBuffer, TargetSampleRate, ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
                 if (port >= 0) {

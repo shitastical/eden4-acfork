@@ -1674,29 +1674,68 @@ PS4 AudioOut opened: port=536870919, 48000 Hz stereo, 512 frames/buffer (10.67 m
 so the hardware accepted the narrower width and the fallback was not used. Audio drain doubled to
 **942 buffers per 10 s (94.2/s)**, exactly 1/10.67 ms.
 
-Frame-gap histogram, last 800 frames of the run, against the same window from Run S:
+**Correction (Run U ingestion):** the histogram below, as first published, was read off
+`frames.log`, which accumulates every session into one file. Split by frame-index resets, the
+file holds 11 sessions / 77,055 rows (11 inlined `# frame,gap_ms` headers). The "last 800
+frames" rows therefore belonged to no particular run and the Run S/T columns could not be
+reproduced from any clearly defined window. The per-session truth, recomputed from the split
+file, is:
 
-| gap | Run S (1024 frames) | Run T (512 frames) |
-| --- | --- | --- |
-| 30–35 ms | 167 | **619** |
-| 40–45 ms | 91 | 39 |
-| 45–50 ms | 149 | 68 |
-| 55–60 ms | 15 | 3 |
-| 95–100 ms | **55** | **1** |
+| window | mean gap | fps | 30–35 ms | 40–45 ms | 45–50 ms | 85–100 ms | >80 ms | >300 ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Run S candidate — session 3 (1024-frame sink, 3600 frames) | 47.1 ms | 21.2 | 2790 (77.5%) | 66 | 193 | 107 | 363 | 17 |
+| Run T candidate — session 4 (512-frame sink, 4320 frames) | 44.2 ms | 22.6 | 2737 (63.4%) | 573 | 488 | 52 | 190 | 19 |
+| …session 4 first 1800 frames | 35.9 ms | 27.9 | 1751 (97.3%) | 0 | 1 | 0 | 13 | 5 |
+| …session 4 last 2520 frames | 50.2 ms | 19.9 | 986 (39.1%) | 573 | 487 | 52 | 177 | 14 |
 
-77% of frames are now locked at the 33.35 ms vsync, and the 100 ms speech stall is gone. The
-prediction in Run S held in the direction and in the amount: frames that were pinned at
-2 × 21.33 ms are now pinned at 33.33 + 10.67 ms, and the 4 × 21.33 ms cluster is reduced to a
-single frame. That settles it — the stall was the device's buffer period, not guest-side work.
+So the original "77% locked at the vsync, 95–100 ms cluster 55 → 1, stall confirmed gone" claim
+does not hold for the session as a whole: the 512-frame build buys real time early in a session
+(97.3% @ 33.33 ms for the first 1800 frames) and then degrades to ~44–50 ms frames as the scene
+goes on. The mechanism conclusion — the guest is coupled to the audio device's buffer period,
+not to anything it is doing on the CPU — still stands (the wait rate matches the drain rate
+exactly), but the size of the effect is not "fixed". The device period quantizes any frame that
+waits on audio; it does not explain the session-level degradation or the 4 s freezes.
 
-What is left in the speech scene is a smaller version of the same thing: a frame that must hand
-over one buffer beyond its vsync pays 44 ms. Reducing it further means reducing the *number of
-buffers the guest asks for per frame*, which is the guest's behaviour, not a ring size — and
-shrinking the period again (256 frames = 5.33 ms) would buy at most ~5 ms on those frames at
-double the syscall rate. Not worth it before the larger hitches are handled.
+What was established before the correction, and is independent of the window: the device now
+drains at the 10.67 ms rate (`audio buffers` 13411 → 14353 per 10 s), the 95–100 ms bucket in
+session 4 is 20 of 4320 frames vs 107 in session 3, and the 45–50 ms frames carry the
+33.33 + 10.67 ms shape. That is enough to justify the 512-frame sink; it was not enough to
+declare the stall over.
 
 The remaining outliers are asset loads, not pacing: single frames of 1.3 s, 1.4 s, 4.1 s and 4.2 s
 inside the same window. `PS4 guest waits` still reports ~7.0 s per 10 s window blocked in
 `svcWaitSynchronization`, of which `KReadableEvent` is 1,145 calls averaging 6.2 ms — consistent
 with the renderer waiting out the remainder of each 10.67 ms buffer, which now overlaps the other
 cores instead of stalling the frame.
+
+## Run U — the instrumentation build, and where the numbers really came from
+
+While re-reading the raw logs to write this, three things were wrong with the record:
+
+1. `frames.log` accumulates every session into one file. Any "last N frames" analysis of it is
+   meaningless; sessions must be split at frame-index resets before any histogram is computed.
+2. The heartbeat's `presented_frames` counter and `frames.log` disagree by about 2x. Until that
+   is reconciled, fps arithmetic should come from `frames.log` only.
+3. `PS4 guest waits` reports waits per 10 s window but `ms/frame` is derived from the same
+   undercounted frame count; the totals (~7.0 s blocked per 10 s window) are the usable number.
+
+Build `Nov 16 2026 09:05:55` (uploaded and digest-verified at `/data/pkg/`; **not installed or
+run yet**) changes three things, all additive and behind ini flags or logging:
+
+- `frames.log` is now session-scoped — non-empty `frames.log` is renamed to
+  `frames.previous.log` and the new file starts with `# frame,gap_ms build=… start=…`. Numbers
+  can no longer mix sessions.
+- Any frame gap ≥ 100 ms logs a `PS4 stall` line: gap, frame number, `stage`, `audio buffers`,
+  cumulative `guest waits` (count + total µs) and `memory callbacks`.
+- `ps4.ini audio_buffer=N` (256/512/1024, 0 = built-in 512) so the buffer-period experiment
+  costs an FTP edit instead of a rebuild.
+- JIT caches: core 0 → 128 MiB (was 96; `{128,128,48,16}` = 320 MiB total, still above the
+  known-good 288). A capacity clear at core 0's ~383k-block working set re-translates ~280 MB,
+  ~70 µs/block ≈ **4.1 s** — the two frames seen in session 4. The `bad_alloc` retry now falls
+  back to the core's *built-in* size instead of half the request (half of an enlarged request
+  could be smaller than the old cache), so a failed experiment cannot launch worse than before.
+
+Still open, in order of expected value: the per-thread wait attribution (is the frame thread the
+one inside `KReadableEvent`?), the runtime pipeline-compile counter (the non-JIT 1.3 s hitches),
+and the `audio_ungated` experiment (release registered buffers on the 5 ms tick instead of after
+device drain; the code choke point is `audio_out_system.cpp` `ReleaseBuffers(true)`).
