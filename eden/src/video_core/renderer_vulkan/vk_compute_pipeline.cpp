@@ -23,6 +23,7 @@
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "common/logging.h"
+#include "common/ps4_diagnostics.h"
 #include "common/settings.h"
 
 namespace Vulkan {
@@ -151,6 +152,13 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
 bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
                                 Tegra::MemoryManager& gpu_memory, Scheduler& scheduler,
                                 BufferCache& buffer_cache, TextureCache& texture_cache) {
+    // Async path: if the pipeline is still compiling on the worker, don't bind anything and don't
+    // block the frame — skip this dispatch and count it. Nothing was recorded yet, so the caller's
+    // early return leaves descriptor/buffer state untouched.
+    if (!is_built.load(std::memory_order_relaxed) && Common::PS4Diagnostics::async_shaders.load()) {
+        Common::PS4Diagnostics::pipeline_skips.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     guest_descriptor_queue.Acquire(scheduler, num_descriptor_entries, uses_descriptor_buffer);
 
     buffer_cache.SetComputeUniformBufferState(info.constant_buffer_mask, &uniform_buffer_sizes);

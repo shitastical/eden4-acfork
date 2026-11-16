@@ -355,7 +355,12 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
       texture_cache{texture_cache_}, shader_notify{shader_notify_},
       use_asynchronous_shaders{Settings::values.use_asynchronous_shaders.GetValue()},
       use_vulkan_pipeline_cache{Settings::values.use_vulkan_driver_pipeline_cache.GetValue()},
-      workers(device.HasBrokenParallelShaderCompiling() ? 1ULL : GetTotalPipelineWorkers(),
+      // ps4.ini shader_workers=N overrides the compile pool size; 0 keeps the hardware-derived
+      // default. A smaller pool frees cores for the guest on this 8-CPU console.
+      workers(Common::PS4Diagnostics::shader_workers.load() != 0
+                  ? static_cast<size_t>(Common::PS4Diagnostics::shader_workers.load())
+                  : (device.HasBrokenParallelShaderCompiling() ? 1ULL
+                                                               : GetTotalPipelineWorkers()),
               "VkPipelineBuilder", {}, Common::ThreadPlacement::Background),
       serialization_thread(1, "VkPipelineSerialization", {},
                            Common::ThreadPlacement::Background) {
@@ -798,7 +803,7 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) const
     if (pipeline->IsBuilt()) {
         return pipeline;
     }
-    if (!use_asynchronous_shaders) {
+    if (!use_asynchronous_shaders && !Common::PS4Diagnostics::async_shaders.load()) {
         return pipeline;
     }
     // If games are using a small index count, we can assume these are full screen quads.
@@ -808,6 +813,8 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) const
     if (draw_state.index_buffer.count <= 6 || draw_state.vertex_buffer.count <= 6) {
         return pipeline;
     }
+    // Async path: the draw does not run this frame. Count it so skipping is observable.
+    Common::PS4Diagnostics::pipeline_skips.fetch_add(1, std::memory_order_relaxed);
     return nullptr;
 }
 

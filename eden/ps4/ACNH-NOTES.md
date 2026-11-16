@@ -1781,3 +1781,28 @@ Experiment order (each one scene, one run, FTP-edit `ps4.ini` or System Settings
 3. `audio_buffer=256` — halves the quantisation step if (2) is not wanted for audio reasons.
 4. `jit_cache_mb0=160` — delays the ~4.1 s core-0 capacity clear (safe: fail-soft retry).
 5. `audio=off` — isolates the audio thread entirely, now that release keeps moving.
+
+## Run W — async shader flag, worker knob, and skip visibility
+
+Build `Nov 16 2026 10:32:21`, uploaded and digest-verified (`357d68c2e8c4155999…`).
+
+Scope chosen: **async flag + measure**, not ubershaders yet. The Vulkan renderer already builds
+pipeline bodies on a worker pool. With the upstream default off, unbuilt pipelines block the frame
+via condition variable. With the PS4 flag on, unbuilt work is skipped instead:
+
+- graphics: `BuiltPipeline()` returns nullptr for large unbuilt draws, the rasterizer returns
+  silently, and a `pipeline_skips` counter is incremented
+- compute: `Configure()` returns false before acquiring descriptors/binding anything; the compute
+  dispatch is skipped and counted
+
+New ini/Settings options (Advanced tab): `async_shaders` (default Off), `shader_workers` (default
+Auto; this maps to the existing worker pool size). Heartbeat line now prints unbuilt-work skipped:
+
+```
+PS4 pipelines: N built, T ms total, M ms longest, K unbuilt-work skipped
+```
+
+Acceptance: baseline must not crash and must print zero skips on scenes already covered by the disk
+cache; `async_shaders=1` run must show non-zero skips only while compile hitches are in view, and
+frame-gap histogram should improve if compiles are the last hitch source. If skips remain zero, or
+skipping causes flicker, ubershaders are not justified by evidence.

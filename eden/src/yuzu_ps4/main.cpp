@@ -266,6 +266,14 @@ std::vector<Option> g_options = {
      "the guest's audio thread never waits on the hardware. Crackle or latency means the guest "
      "ran ahead of playback.", "audio",
      {{"0", "Off"}, {"1", "On"}}},
+    {"async_shaders", "Async shaders",
+     "On: draws whose pipeline is still compiling are skipped instead of frozen — fewer hitches, "
+     "possible brief missing geometry. Off blocks until built.", "advanced",
+     {{"0", "Off"}, {"1", "On"}}},
+    {"shader_workers", "Shader compile workers",
+     "Compile threads for runtime pipelines; 0 keeps the built-in default. On this 8-CPU console "
+     "4 keeps two cores free for the guest.", "advanced",
+     {{"0", "Auto"}, {"1", "1"}, {"2", "2"}, {"4", "4"}, {"6", "6"}, {"7", "7"}}},
     {"jit_cache_mb", "JIT code cache (MiB)",
      "Every core; 0 uses the built-in 128/128/48/16. A cache that is too small clears itself and "
      "re-compiles everything, which shows up as multi-second stalls.", "advanced",
@@ -346,6 +354,9 @@ void ApplyOptions() {
     Common::PS4Diagnostics::audio_frames =
         static_cast<u32>(std::strtoul(OptionValue("audio_buffer"), nullptr, 10));
     Common::PS4Diagnostics::audio_ungated = enabled("audio_ungated");
+    Common::PS4Diagnostics::async_shaders = enabled("async_shaders");
+    Common::PS4Diagnostics::shader_workers =
+        static_cast<u32>(std::strtoul(OptionValue("shader_workers"), nullptr, 10));
     Common::PS4Diagnostics::jit_cache_mb = static_cast<u32>(std::strtoul(OptionValue("jit_cache_mb"), nullptr, 10));
     for (size_t core = 0; core < 4; core++) {
         Common::PS4Diagnostics::jit_cache_mb_core[core] = static_cast<u32>(std::strtoul(
@@ -765,14 +776,17 @@ void RunGame(const Game& game, OrbisFrontend::Controller& controller) {
                      Common::PS4Diagnostics::block_reuse_proven.exchange(0),
                      Common::PS4Diagnostics::block_reuse_recompiled.exchange(0));
             // Pipelines built at runtime this window: a non-zero count with a long build here is
-            // shader compilation, which is the only hitch source that leaves no other trace.
+            // shader compilation, which is the only hitch source that leaves no other trace. The
+            // skip count is how often the async path actually elided a draw whose pipeline wasn't
+            // ready — zero skips across runs means nothing reaches the rasterizer unbuilt.
             LOG_INFO(Frontend,
-                     "PS4 pipelines: {} built, {:.1f} ms total, {:.1f} ms longest",
+                     "PS4 pipelines: {} built, {:.1f} ms total, {:.1f} ms longest, {} unbuilt-work skipped",
                      Common::PS4Diagnostics::pipeline_builds.exchange(0),
                      static_cast<double>(Common::PS4Diagnostics::pipeline_build_us.exchange(0)) /
                          1000.0,
                      static_cast<double>(Common::PS4Diagnostics::pipeline_build_max_us.exchange(0)) /
-                         1000.0);
+                         1000.0,
+                     Common::PS4Diagnostics::pipeline_skips.exchange(0));
             if (Common::PS4Diagnostics::profiler)
                 DrainProfiler(system);
             next_status = std::chrono::steady_clock::now() + std::chrono::seconds{10};

@@ -39,6 +39,12 @@ inline std::atomic<bool> framelog{true};
 // the gap a light frame lands on (33.33 ms + one period) without touching anything else. It exists
 // as a setting because that test used to cost a rebuild and an install.
 inline std::atomic<u32> audio_frames{0};
+// ps4.ini "async_shaders=1": on a graphics/compute pipeline cache miss, draw with the unbuilt
+// pipeline at all (skip the work) instead of blocking the frame on a condition variable.
+// ps4.ini "shader_workers=N": compile workers; 0 keeps the built-in default. Off by default:
+// skipping can flicker briefly and costs nothing the 433-pipeline disk cache doesn't already cover.
+inline std::atomic<bool> async_shaders{false};
+inline std::atomic<u32> shader_workers{0};
 // ps4.ini "audio_ungated=1": release registered AudioOut buffers on the 5 ms tick instead of
 // waiting for the device to drain them, and signal the buffer event as soon as a buffer is
 // registered. The guest's audio thread then never blocks waiting for the hardware; buffers queue
@@ -94,6 +100,10 @@ inline std::atomic<const char*> stage{"waiting for guest display"};
 inline std::atomic<u64> pipeline_builds{};
 inline std::atomic<u64> pipeline_build_us{};
 inline std::atomic<u64> pipeline_build_max_us{};
+// Draws skipped because their pipeline was still compiling while async_shaders=1 (graphics only;
+// compute misses are counted on the compute path). This is what makes "async" observable: if this
+// stays zero across runs, runtime compiles are not reaching the rasterizer at all.
+inline std::atomic<u64> pipeline_skips{};
 inline void NotePipelineBuild(u64 us) {
     pipeline_builds.fetch_add(1, std::memory_order_relaxed);
     pipeline_build_us.fetch_add(us, std::memory_order_relaxed);
