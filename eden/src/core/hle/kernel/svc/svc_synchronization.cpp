@@ -6,7 +6,10 @@
 
 #ifdef __OPENORBIS__
 #include <chrono>
+#include <cstdio>
+#include <string>
 #include "common/ps4_diagnostics.h"
+#include "core/arm/debug.h"
 #endif
 #include "common/scope_exit.h"
 #include "common/scratch_buffer.h"
@@ -110,8 +113,23 @@ Result WaitSynchronization(Core::System& system, int32_t* out_index, u64 user_ha
         const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
                                             std::chrono::steady_clock::now() - ps4_wait_start)
                                             .count());
-        Common::PS4Diagnostics::NoteGuestWait(
-            us, num_handles > 0 && objs[0] != nullptr ? objs[0]->GetTypeName() : "none");
+        const char* name = num_handles > 0 && objs[0] != nullptr ? objs[0]->GetTypeName() : "none";
+        Common::PS4Diagnostics::NoteGuestWait(us, name);
+        // Only waits that can move a frame are attributed to their thread; the name lookup reads
+        // guest memory, so it must not happen on every 6.2 ms audio handshake.
+        if (us >= 2000) {
+            auto& thread = GetCurrentThread(system.Kernel());
+            const std::string tname =
+                Core::GetThreadName(&thread).value_or("");
+            char file_as[32];
+            if (tname.empty()) {
+                std::snprintf(file_as, sizeof(file_as), "tid=%llx",
+                              static_cast<unsigned long long>(thread.GetThreadId()));
+            } else {
+                std::snprintf(file_as, sizeof(file_as), "%s", tname.c_str());
+            }
+            Common::PS4Diagnostics::NoteGuestWaitThread(us, thread.GetThreadId(), file_as);
+        }
     }
 #endif
 

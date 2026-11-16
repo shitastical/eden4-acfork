@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,7 +24,12 @@ public:
     explicit NullSinkStreamImpl(Core::System& system_, StreamType type_)
         : SinkStream{system_, type_} {}
     ~NullSinkStreamImpl() override {}
-    void AppendBuffer(SinkBuffer&, std::span<s16>) override {}
+    void AppendBuffer(SinkBuffer&, std::span<s16> samples) override {
+        // Nothing is played, but the guest must still see buffers released: count the samples as
+        // played the moment they arrive so audio=off runs the guest at its own pace instead of
+        // freezing buffer release after ~25 ms of queued audio.
+        CountPlayedInstantly(samples.size() / std::max<u32>(device_channels, 1));
+    }
     std::vector<s16> ReleaseBuffer(u64) override {
         return {};
     }

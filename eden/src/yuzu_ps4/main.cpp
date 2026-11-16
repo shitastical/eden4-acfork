@@ -261,8 +261,13 @@ std::vector<Option> g_options = {
      "Frames per device buffer; 0 uses the built-in 512 (10.67 ms). A light frame cannot land "
      "tighter than one vsync plus one of these.", "audio",
      {{"0", "Auto"}, {"256", "256"}, {"512", "512"}, {"1024", "1024"}}},
+    {"audio_ungated", "Audio ungated",
+     "Diagnostics: buffers are released on the tick instead of after the device drains them, so "
+     "the guest's audio thread never waits on the hardware. Crackle or latency means the guest "
+     "ran ahead of playback.", "audio",
+     {{"0", "Off"}, {"1", "On"}}},
     {"jit_cache_mb", "JIT code cache (MiB)",
-     "Every core; 0 uses the built-in 96/128/48/16. A cache that is too small clears itself and "
+     "Every core; 0 uses the built-in 128/128/48/16. A cache that is too small clears itself and "
      "re-compiles everything, which shows up as multi-second stalls.", "advanced",
      {{"0", "Auto"}, {"64", "64"}, {"96", "96"}, {"128", "128"}, {"160", "160"}}},
     {"jit_cache_mb0", "JIT code cache, core 0 (MiB)",
@@ -340,6 +345,7 @@ void ApplyOptions() {
                                           : Settings::AudioEngine::Ps4);
     Common::PS4Diagnostics::audio_frames =
         static_cast<u32>(std::strtoul(OptionValue("audio_buffer"), nullptr, 10));
+    Common::PS4Diagnostics::audio_ungated = enabled("audio_ungated");
     Common::PS4Diagnostics::jit_cache_mb = static_cast<u32>(std::strtoul(OptionValue("jit_cache_mb"), nullptr, 10));
     for (size_t core = 0; core < 4; core++) {
         Common::PS4Diagnostics::jit_cache_mb_core[core] = static_cast<u32>(std::strtoul(
@@ -723,6 +729,23 @@ void RunGame(const Game& game, OrbisFrontend::Controller& controller) {
                         slot.count = 0;
                         slot.max_us = 0;
                     }
+                    // ...and by the guest thread that parked: a KReadableEvent total tells us the
+                    // wait class, this says whether the frame thread is the one doing it. The
+                    // question this answers: is the steady 44 ms frame the main thread inside the
+                    // audio handshake, or some other thread whose waiting is harmless.
+                    for (int i = 0; i < Common::PS4Diagnostics::kGuestThreadSlots; i++) {
+                        auto& slot = Common::PS4Diagnostics::guest_thread_waits[i];
+                        if (!slot.tid)
+                            continue;
+                        LOG_INFO(Frontend,
+                                 "PS4 guest waits:   {} tid={:#x} {} calls, {:.1f} ms total",
+                                 slot.name, static_cast<unsigned long long>(slot.tid), slot.count,
+                                 static_cast<double>(slot.us) / 1000.0);
+                        slot.tid = 0;
+                        slot.name[0] = '\0';
+                        slot.us = 0;
+                        slot.count = 0;
+                    }
                 }
             }
             // Guest atomics for the same window. Each one is a host call into the exclusive monitor
@@ -741,6 +764,15 @@ void RunGame(const Game& game, OrbisFrontend::Controller& controller) {
                      Common::PS4Diagnostics::block_reuse_kept.exchange(0),
                      Common::PS4Diagnostics::block_reuse_proven.exchange(0),
                      Common::PS4Diagnostics::block_reuse_recompiled.exchange(0));
+            // Pipelines built at runtime this window: a non-zero count with a long build here is
+            // shader compilation, which is the only hitch source that leaves no other trace.
+            LOG_INFO(Frontend,
+                     "PS4 pipelines: {} built, {:.1f} ms total, {:.1f} ms longest",
+                     Common::PS4Diagnostics::pipeline_builds.exchange(0),
+                     static_cast<double>(Common::PS4Diagnostics::pipeline_build_us.exchange(0)) /
+                         1000.0,
+                     static_cast<double>(Common::PS4Diagnostics::pipeline_build_max_us.exchange(0)) /
+                         1000.0);
             if (Common::PS4Diagnostics::profiler)
                 DrainProfiler(system);
             next_status = std::chrono::steady_clock::now() + std::chrono::seconds{10};

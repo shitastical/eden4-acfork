@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <fstream>
 #include <iostream>
@@ -17,6 +18,7 @@
 #include "common/cityhash.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
+#include "common/ps4_diagnostics.h"
 #include "common/thread_worker.h"
 #include "core/core.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
@@ -597,7 +599,12 @@ ComputePipeline* PipelineCache::CurrentComputePipeline() {
     if (!is_new) {
         return pipeline.get();
     }
+    const auto build_start{std::chrono::steady_clock::now()};
     pipeline = CreateComputePipeline(key, shader);
+    Common::PS4Diagnostics::NotePipelineBuild(
+        static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - build_start)
+                             .count()));
     return pipeline.get();
 }
 
@@ -768,7 +775,14 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
     const auto [pair, is_new]{graphics_cache.try_emplace(graphics_key)};
     auto& pipeline{pair->second};
     if (is_new) {
+        // A miss here means Maxwell→SPIR-V and the driver's ACO compile run on the render thread,
+        // in this frame. Counted so a hitch with no JIT clear names itself in the log.
+        const auto build_start{std::chrono::steady_clock::now()};
         pipeline = CreateGraphicsPipeline();
+        Common::PS4Diagnostics::NotePipelineBuild(
+            static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now() - build_start)
+                                 .count()));
     }
     if (!pipeline) {
         return nullptr;

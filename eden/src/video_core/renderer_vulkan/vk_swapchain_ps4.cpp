@@ -80,13 +80,14 @@ void LogFrame(u64 frame) {
         if (gap >= 100.0) {
             LOG_INFO(Render_Vulkan,
                      "PS4 stall: {:.1f} ms at frame {}, stage={}, audio buffers={}, guest waits={} "
-                     "({:.0f} ms blocked in total), memory callbacks={}",
+                     "({:.0f} ms blocked in total), memory callbacks={}, pipelines built={}",
                      gap, static_cast<unsigned long long>(frame),
                      Common::PS4Diagnostics::stage.load(),
                      Common::PS4Diagnostics::audio_buffers.load(),
                      Common::PS4Diagnostics::guest_wait_count.load(),
                      static_cast<double>(Common::PS4Diagnostics::guest_wait_us.load()) / 1000.0,
-                     Common::PS4Diagnostics::MemoryCallbackTotal());
+                     Common::PS4Diagnostics::MemoryCallbackTotal(),
+                     Common::PS4Diagnostics::pipeline_builds.load());
         }
         fprintf(file, "%llu,%.2f\n", static_cast<unsigned long long>(frame), gap);
         if (++pending >= 120) {

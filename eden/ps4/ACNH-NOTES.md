@@ -1739,3 +1739,45 @@ Still open, in order of expected value: the per-thread wait attribution (is the 
 one inside `KReadableEvent`?), the runtime pipeline-compile counter (the non-JIT 1.3 s hitches),
 and the `audio_ungated` experiment (release registered buffers on the 5 ms tick instead of after
 device drain; the code choke point is `audio_out_system.cpp` `ReleaseBuffers(true)`).
+
+## Run V — ungating the audio, and counters that name the next stall
+
+Build `Nov 16 2026 09:53:43`, uploaded to `/data/pkg/` (sha256 `87a410f339479aeb…`,
+round-trip verified). Supersedes the 09:05:55 package; install this one.
+
+The hypothesis this build tests, now traced end to end in the code: the guest's buffer-consumed
+event only fires after the PS4 device drains (`sceAudioOutOutput` paces `ProcessAudioOutAndRender`
+→ played-sample counts → the 5 ms tick → `AudioBuffers::ReleaseBuffers` checks
+`IsBufferConsumed` → signal). The ~94 `KReadableEvent` waits per second match the 10.67 ms drain
+rate exactly, and the steady 44.4 ms frame is 33.33 ms vsync + 10.67 ms — so a frame coupled to
+an audio handover pays one full device period. If that is the whole story, the guest's own work
+fits inside 33.33 ms (session 4's first 1800 frames were 97.3% locked there).
+
+New in this build:
+
+- **`ps4.ini audio_ungated=1`** (default 0): `System::ReleaseBuffers` passes `force=true` into
+  `AudioBuffers::ReleaseBuffers`, so the 5 ms tick releases every registered buffer whether or not
+  the device drained it, and `System::AppendBuffer` signals the event on submit. The guest's audio
+  thread never waits on hardware; buffers queue in the sink (0.68 s sample ring, guest capped at
+  32) and still play at the device's rate. Watch for crackle/latency — that is the guest having
+  run ahead, and it is bounded by the ring.
+- **Per-thread guest waits**: the `svcWaitSynchronization` hook now attributes waits ≥2 ms to the
+  guest thread (`Core::GetThreadName`, else `tid=0x…`) — heartbeat prints
+  `PS4 guest waits: <name> tid=… N calls, X ms total`. This answers whether the frame thread is
+  the one inside `KReadableEvent`.
+- **`PS4 pipelines`**: runtime graphics/compute pipeline builds are timed at the cache-miss slow
+  path (`CurrentGraphicsPipelineSlowPath` / `CurrentComputePipeline`) and printed per window as
+  `PS4 pipelines: N built, X ms total, Y ms longest`; the `PS4 stall` line carries the cumulative
+  count. A ≥100 ms frame with no JIT clear and a non-zero count here is shader compilation.
+- **`audio=off` is now a valid A/B**: `NullSinkStreamImpl::AppendBuffer` counts appended samples
+  as played (`SinkStream::CountPlayedInstantly`), so buffer release no longer freezes after the
+  first ~25 ms of queued audio under the null sink.
+
+Experiment order (each one scene, one run, FTP-edit `ps4.ini` or System Settings, then pull
+`eden.log` + `frames.log`; frames.log is now one session per file with the build in its header):
+
+1. Baseline, all defaults — confirms the new counters print and gets the reference histogram.
+2. `audio_ungated=1` — the decisive test: mean gap should fall from ~44 ms toward 33.3 ms.
+3. `audio_buffer=256` — halves the quantisation step if (2) is not wanted for audio reasons.
+4. `jit_cache_mb0=160` — delays the ~4.1 s core-0 capacity clear (safe: fail-soft retry).
+5. `audio=off` — isolates the audio thread entirely, now that release keeps moving.

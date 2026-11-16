@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 #include <sys/types.h>
@@ -38,6 +39,13 @@ inline std::atomic<bool> framelog{true};
 // the gap a light frame lands on (33.33 ms + one period) without touching anything else. It exists
 // as a setting because that test used to cost a rebuild and an install.
 inline std::atomic<u32> audio_frames{0};
+// ps4.ini "audio_ungated=1": release registered AudioOut buffers on the 5 ms tick instead of
+// waiting for the device to drain them, and signal the buffer event as soon as a buffer is
+// registered. The guest's audio thread then never blocks waiting for the hardware; buffers queue
+// in the sink (0.68 s of sample ring, the guest's own 32-buffer cap) and play at the device's
+// rate either way. This is the experiment that says whether the 44 ms frame is the guest waiting
+// on the audio period: if it is, frames should collapse to the 33.33 ms vsync with it on.
+inline std::atomic<bool> audio_ungated{false};
 // The compile stamp of the frontend, so anything else that writes a log file can name the build it
 // came from instead of carrying its own __DATE__ that a partial rebuild would leave stale.
 inline std::atomic<const char*> build_stamp{"unknown"};
@@ -79,6 +87,21 @@ inline std::atomic<u64> block_reuse_proven{};
 inline std::atomic<u64> block_reuse_recompiled{};
 inline std::atomic<u64> presented_frames{};
 inline std::atomic<const char*> stage{"waiting for guest display"};
+// Runtime pipeline builds on the render thread (vk_pipeline_cache.cpp): a cache miss that has to
+// compile Maxwell→SPIR-V and let RADV's ACO do its work costs a hitch right there. Counted per
+// window so a stall line with no JIT clear and a non-zero count here names shader compilation as
+// the cause instead of leaving it a guess.
+inline std::atomic<u64> pipeline_builds{};
+inline std::atomic<u64> pipeline_build_us{};
+inline std::atomic<u64> pipeline_build_max_us{};
+inline void NotePipelineBuild(u64 us) {
+    pipeline_builds.fetch_add(1, std::memory_order_relaxed);
+    pipeline_build_us.fetch_add(us, std::memory_order_relaxed);
+    u64 previous = pipeline_build_max_us.load(std::memory_order_relaxed);
+    while (us > previous &&
+           !pipeline_build_max_us.compare_exchange_weak(previous, us, std::memory_order_relaxed)) {
+    }
+}
 // Guest blocking time inside svcWaitSynchronization (svc_synchronization.cpp): the one place an
 // emulated thread parks. A frame that is CPU bound has to *run*; a frame whose threads wait on each
 // other or on a GPU fence spends its wall time here. The slots keep the longest waits by object
@@ -130,6 +153,48 @@ inline void NoteGuestWait(u64 us, const char* name) {
     free_slot->us = us;
     free_slot->count = 1;
     free_slot->max_us = us;
+    guest_wait_lock.clear(std::memory_order_release);
+}
+// The same waits, keyed by *which guest thread* parked: the class slot says the wait was on a
+// KReadableEvent, this says whether it was the game's frame thread doing it (the question that
+// decides whether the audio period is the frame's gate). tid comes from KThread::GetThreadId and
+// name from Core::GetThreadName (guest memory); an unnamed thread is filed under tid=<hex>.
+constexpr int kGuestThreadSlots = 8;
+struct GuestThreadSlot {
+    u64 tid{};
+    char name[28]{};
+    u64 us{};
+    u64 count{};
+};
+inline GuestThreadSlot guest_thread_waits[kGuestThreadSlots]{};
+inline void NoteGuestWaitThread(u64 us, u64 tid, const char* name) {
+    while (guest_wait_lock.test_and_set(std::memory_order_acquire)) {
+    }
+    GuestThreadSlot* free_slot = nullptr;
+    for (int i = 0; i < kGuestThreadSlots; i++) {
+        GuestThreadSlot& slot = guest_thread_waits[i];
+        if (slot.tid == tid) {
+            slot.us += us;
+            slot.count++;
+            guest_wait_lock.clear(std::memory_order_release);
+            return;
+        }
+        if (!slot.tid && !free_slot) {
+            free_slot = &slot;
+        }
+    }
+    if (!free_slot) {
+        free_slot = &guest_thread_waits[0];
+        for (int i = 1; i < kGuestThreadSlots; i++) {
+            if (guest_thread_waits[i].us < free_slot->us) {
+                free_slot = &guest_thread_waits[i];
+            }
+        }
+    }
+    free_slot->tid = tid;
+    free_slot->us = us;
+    free_slot->count = 1;
+    std::snprintf(free_slot->name, sizeof(free_slot->name), "%s", name);
     guest_wait_lock.clear(std::memory_order_release);
 }
 

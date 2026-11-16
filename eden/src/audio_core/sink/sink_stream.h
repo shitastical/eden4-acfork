@@ -222,6 +222,13 @@ protected:
      */
     void SignalPause();
 
+    /**
+     * Count appended samples as played immediately, for sinks with no device. Without this the
+     * played-sample count stays at zero under audio=off and buffer release freezes after the first
+     * ~25 ms of queued audio, which makes the null-sink run stall the guest instead of pacing it.
+     */
+    void CountPlayedInstantly(u64 frames);
+
 protected:
     /// Core system
     Core::System& system;
