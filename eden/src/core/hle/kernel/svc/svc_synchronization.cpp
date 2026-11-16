@@ -7,9 +7,7 @@
 #ifdef __OPENORBIS__
 #include <chrono>
 #include <cstdio>
-#include <string>
 #include "common/ps4_diagnostics.h"
-#include "core/arm/debug.h"
 #endif
 #include "common/scope_exit.h"
 #include "common/scratch_buffer.h"
@@ -115,19 +113,15 @@ Result WaitSynchronization(Core::System& system, int32_t* out_index, u64 user_ha
                                             .count());
         const char* name = num_handles > 0 && objs[0] != nullptr ? objs[0]->GetTypeName() : "none";
         Common::PS4Diagnostics::NoteGuestWait(us, name);
-        // Only waits that can move a frame are attributed to their thread; the name lookup reads
-        // guest memory, so it must not happen on every 6.2 ms audio handshake.
+        // Only waits that can move a frame are attributed to their thread. Thread *names* live in
+        // guest memory; that lookup is the only new code reachable in the 4.5 s launch-crash
+        // window, so it is out until the crash is understood. The id alone still says whether one
+        // thread owns the waiting.
         if (us >= 2000) {
-            auto& thread = GetCurrentThread(system.Kernel());
-            const std::string tname =
-                Core::GetThreadName(&thread).value_or("");
+            const auto& thread = GetCurrentThread(system.Kernel());
             char file_as[32];
-            if (tname.empty()) {
-                std::snprintf(file_as, sizeof(file_as), "tid=%llx",
-                              static_cast<unsigned long long>(thread.GetThreadId()));
-            } else {
-                std::snprintf(file_as, sizeof(file_as), "%s", tname.c_str());
-            }
+            std::snprintf(file_as, sizeof(file_as), "tid=%llx",
+                          static_cast<unsigned long long>(thread.GetThreadId()));
             Common::PS4Diagnostics::NoteGuestWaitThread(us, thread.GetThreadId(), file_as);
         }
     }
