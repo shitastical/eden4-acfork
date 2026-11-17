@@ -15,4 +15,8 @@ Clubhouse Games hang (test builds 00.09-00.11).
 The zstd tests need input files: compress any data you like with `zstd` into `data/a.zst` and
 `data/b.zst` (their xxh64 is printed for comparison between runs). No test data is included.
 
-Run the harness after every JIT change.
+Run the harness after every JIT change. `./run_local.sh` is the one-command laptop loop: it builds
+Dynarmic and the harness, builds all three guest variants plus the torture guest, generates
+deterministic zstd inputs, derives their expected hashes from the reference mode, and runs the full
+matrix. It falls back from `clang-21` to installed clang/lld/objcopy versions when the PS4 toolchain
+binaries are not on `PATH`.
