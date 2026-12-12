@@ -17,6 +17,12 @@
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#ifdef __OPENORBIS__
+#ifdef __OPENORBIS__
+#include <chrono>
+#endif
+#include "common/ps4_diagnostics.h"
+#endif
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/control/channel_state.h"
@@ -260,9 +266,25 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
 }
 
 void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
+#ifdef __OPENORBIS__
+    // Everything this guest draw call costs on the calling thread: the state update, the buffer and
+    // texture cache sync, pipeline configuration, and handing the draw to the worker. record_us
+    // covers only the worker executing the recorded vkCmd* calls, so if the per-draw cost is ours
+    // it has to show up here instead.
+    const auto ps4_draw_start = std::chrono::steady_clock::now();
+    SCOPE_EXIT {
+        Common::PS4Diagnostics::NoteHleDraw(static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - ps4_draw_start)
+                .count()));
+    };
+#endif
     PrepareDraw(is_indexed, [this, is_indexed, instance_count] {
         const auto& draw_state = maxwell3d->draw_manager.draw_state;
         const u32 num_instances{instance_count};
+#ifdef __OPENORBIS__
+        Common::PS4Diagnostics::draw_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
         const DrawParams draw_params{MakeDrawParams(draw_state, num_instances, is_indexed)};
 
         scheduler.Record([draw_params](vk::CommandBuffer cmdbuf) {

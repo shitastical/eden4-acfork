@@ -14,6 +14,7 @@
 #include "core/hle/service/vi/conductor.h"
 #include "core/hle/service/vi/container.h"
 #include "core/hle/service/vi/display_list.h"
+#include "common/ps4_diagnostics.h"
 #include "core/hle/service/vi/vsync_manager.h"
 
 constexpr auto FrameNs = std::chrono::nanoseconds{1000000000 / 60};
@@ -74,6 +75,9 @@ void Conductor::UnlinkVsyncEvent(u64 display_id, Event* event) {
 }
 
 void Conductor::ProcessVsync() {
+#ifdef __OPENORBIS__
+    Common::PS4Diagnostics::NoteVsync();
+#endif
     Common::PollThreadPolicies();
     Common::ADPF::SetTargetWorkDuration(std::chrono::nanoseconds{this->GetFramePeriodNs()});
 

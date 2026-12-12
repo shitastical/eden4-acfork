@@ -369,6 +369,12 @@ elseif (UNIX AND NOT HAIKUOS)
         target_link_libraries(dynarmic PRIVATE rt)
     endif()
     target_sources(dynarmic PRIVATE backend/exception_handler_posix.cpp)
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Orbis" OR YUZU_PS4)
+    # CMake does not consider OpenOrbis a UNIX system, so this used to fall through to the generic
+    # handler. That stub returns false from SupportsFastmem(), which makes ShouldFastmem() refuse
+    # every access: fastmem could never emit a single instruction on the PS4 no matter what the
+    # arena or ps4.ini said. The sysroot provides sigaction, sigaltstack and the musl ucontext.
+    target_sources(dynarmic PRIVATE backend/exception_handler_posix.cpp)
 else()
     target_sources(dynarmic PRIVATE backend/exception_handler_generic.cpp)
 endif()

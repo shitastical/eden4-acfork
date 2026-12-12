@@ -25,6 +25,10 @@
 
 #if defined(__OPENORBIS__)
 #include <orbis/libkernel.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <ucontext.h>
+#include "common/ps4_diagnostics.h"
 #elif defined(__linux__)
 #include <sys/random.h>
 #elif defined(__APPLE__)
@@ -405,16 +409,64 @@ private:
 
 #elif defined(__OPENORBIS__)
 
-// The console cannot reserve Eden's 512 GiB fastmem arena. Keep guest RAM in direct
-// memory and let the JIT use software page tables; flexible memory holds the app heap.
+namespace {
+
+// Dynarmic's fastmem design assumes that reading an unmapped page raises SIGSEGV to a user handler
+// and that the handler can resume execution somewhere else. The PS4 kernel is not a stock Linux, so
+// measure that round trip before any guest mapping trusts an alias: a kernel which accepted the
+// sigaction call but did not deliver the fault would turn the first guard-page access into a hard
+// crash instead of the intended one-fault-then-recompile slow path.
+sigjmp_buf fault_probe_jmp;
+
+[[gnu::noinline]] void FaultProbeRecover() {
+    siglongjmp(fault_probe_jmp, 1);
+}
+
+void FaultProbeHandler(int, siginfo_t*, void* raw_context) {
+    auto* context = static_cast<ucontext_t*>(raw_context);
+    // The PS4 mcontext starts with the musl x86_64 gregset: slot 16 is REG_RIP. Resuming at the
+    // recovery stub with the faulting stack intact is exactly what the real handler does.
+    auto* gregs = reinterpret_cast<unsigned long long*>(&context->uc_mcontext);
+    gregs[16] = reinterpret_cast<unsigned long long>(&FaultProbeRecover);
+}
+
+bool ProbeFaultHandler(u8* guard_page) {
+    struct sigaction action {};
+    struct sigaction previous {};
+    action.sa_sigaction = &FaultProbeHandler;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGSEGV, &action, &previous) != 0) {
+        return false;
+    }
+    bool delivered = false;
+    if (sigsetjmp(fault_probe_jmp, 1) == 0) {
+        volatile const u8 sink = guard_page[0];
+        (void)sink;
+    } else {
+        delivered = true;
+    }
+    sigaction(SIGSEGV, &previous, nullptr);
+    return delivered;
+}
+
+} // Anonymous namespace
+
+// Guest RAM lives in a direct-memory block. Fastmem reserves a separate 16 GiB virtual arena and
+// maps the same physical pages into it at their guest virtual addresses, so the JIT can replace
+// its two-level page-table walk with one base+offset access. The arena is address space, not RAM:
+// only pages the guest actually maps are aliased, and every other page stays an unmapped guard
+// page whose fault is handled by the checked fallback. If the reservation fails, fastmem is left
+// off and the software page table keeps working.
 class HostMemory::Impl {
 public:
-    explicit Impl(size_t size) {
+    explicit Impl(size_t backing_size_, size_t virtual_size_)
+        : backing_size{backing_size_}, virtual_size{virtual_size_} {
         constexpr size_t page_size = 0x4000;
-        if (size == 0 || size > SIZE_MAX - (page_size - 1)) {
+        if (backing_size == 0 || backing_size > SIZE_MAX - (page_size - 1)) {
             throw std::bad_alloc{};
         }
-        allocated_size = AlignUp(size, page_size);
+        allocated_size = AlignUp(backing_size, page_size);
         int result = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(),
             allocated_size, page_size, ORBIS_KERNEL_WB_ONION, &physical);
         if (result != 0) {
@@ -431,18 +483,343 @@ public:
             throw std::bad_alloc{};
         }
         backing_base = static_cast<u8*>(address);
-        LOG_INFO(HW_Memory, "PS4 guest RAM: {} MiB at {}, software page tables",
-                 allocated_size >> 20, address);
+        LOG_INFO(HW_Memory, "PS4 guest RAM: {} MiB at {}", allocated_size >> 20, address);
+    }
+
+    bool Init() {
+        // Stamp the compiled binary so a console log can be matched to the package that produced
+        // it; several of these builds are byte-identical in size and only the strings differ.
+        LOG_INFO(HW_Memory, "PS4 fastmem: build stamp {} {}", __DATE__, __TIME__);
+        if (virtual_size == 0) {
+            LOG_INFO(HW_Memory, "PS4 fastmem: no virtual arena requested, software page tables");
+            return false;
+        }
+        // 2 MiB alignment keeps the arena out of the way of the kernel's large mappings.
+        virtual_reserved_size = AlignUp(virtual_size, 0x200000);
+        void* address = nullptr;
+        const int result =
+            sceKernelReserveVirtualRange(&address, virtual_reserved_size, 0, 0x200000);
+        if (result != 0 || address == nullptr) {
+            virtual_reserved_size = 0;
+            LOG_WARNING(HW_Memory,
+                        "PS4 fastmem: {} GiB address reservation failed: {:#x}; software page tables",
+                        virtual_size >> 30, static_cast<u32>(result));
+            return false;
+        }
+        virtual_base = static_cast<u8*>(address);
+        LOG_INFO(HW_Memory, "PS4 fastmem arena: {} GiB reserved at {}", virtual_size >> 30,
+                 address);
+        // Direct memory is handed out in 16 KiB units, so a 4 KiB guest page may not be aliasable
+        // on its own; probe which granularity the kernel really accepts before any guest mapping
+        // depends on it. When only 16 KiB works, a 4 KiB mapping inside a group cannot be
+        // expressed, so Map() withdraws the whole group instead of leaving a stale alias in place
+        // and the JIT takes one fault there before recompiling through the checked page table.
+        const size_t alias_step = ProbeAliasGranularity();
+        if (alias_step == 0) {
+            // No verified alias means every guest mapping would stay a guard page while the JIT
+            // still indexed the arena, so hand the JIT no arena at all.
+            sceKernelMunmap(virtual_base, virtual_reserved_size);
+            virtual_base = nullptr;
+            virtual_reserved_size = 0;
+            Common::PS4Diagnostics::fastmem_usable.store(false);
+            LOG_WARNING(HW_Memory,
+                        "PS4 fastmem: no usable direct-memory alias; fastmem disabled, software "
+                        "page tables");
+            return false;
+        }
+        alias_granularity = alias_step;
+        LOG_INFO(HW_Memory, "PS4 fastmem: {} KiB aliases ({})", alias_granularity >> 10,
+                 alias_granularity == 0x1000 ? "guest pages alias 1:1"
+                                             : "4 KiB pages fault to the checked path");
+        if (!ProbeFaultHandler(virtual_base)) {
+            // Without a working fault handler the first guard-page access would be a hard crash
+            // instead of the checked-path fallback, so withdraw the arena, not just its counters.
+            sceKernelMunmap(virtual_base, virtual_reserved_size);
+            virtual_base = nullptr;
+            virtual_reserved_size = 0;
+            Common::PS4Diagnostics::fastmem_usable.store(false);
+            LOG_WARNING(HW_Memory,
+                        "PS4 fastmem: SIGSEGV round trip failed; fastmem disabled, software page "
+                        "tables");
+            return false;
+        }
+        Common::PS4Diagnostics::fastmem_usable.store(true);
+        return true;
+    }
+
+    // Guest pages are 4 KiB, but direct memory is allocated in 16 KiB units, so aliasing a single
+    // guest page needs a 4 KiB-aligned direct-memory mapping. Whether the kernel accepts that is
+    // undocumented and cannot be inferred, so prove it on scratch pages before any guest mapping
+    // depends on it: getting it wrong is exactly the stale-read loading hang. Returns the verified
+    // granularity, or 0 when the kernel refuses a fixed alias at both sizes.
+    size_t ProbeAliasGranularity() {
+        constexpr size_t probe_size = 0x10000;
+        off_t probe_physical = 0;
+        int result = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), probe_size,
+                                                   page_size, ORBIS_KERNEL_WB_ONION,
+                                                   &probe_physical);
+        if (result != 0) {
+            LOG_INFO(HW_Memory, "PS4 fastmem: probe step direct-alloc failed: {:#x}",
+                     static_cast<u32>(result));
+            return 0;
+        }
+        void* probe_base = nullptr;
+        result = sceKernelMapDirectMemory(&probe_base, probe_size, prot_cpu_read | prot_cpu_write,
+                                          0, probe_physical, page_size);
+        if (result != 0) {
+            sceKernelReleaseDirectMemory(probe_physical, probe_size);
+            LOG_INFO(HW_Memory, "PS4 fastmem: probe step base-map failed: {:#x}",
+                     static_cast<u32>(result));
+            return 0;
+        }
+        auto* bytes = static_cast<u8*>(probe_base);
+        for (size_t i = 0; i < probe_size; ++i) {
+            bytes[i] = static_cast<u8>((i * 37u) + 11u);
+        }
+
+        void* scratch = nullptr;
+        result = sceKernelReserveVirtualRange(&scratch, probe_size, 0, page_size);
+        if (result != 0 || scratch == nullptr) {
+            LOG_INFO(HW_Memory, "PS4 fastmem: probe step scratch-reserve failed: {:#x}",
+                     static_cast<u32>(result));
+            sceKernelMunmap(probe_base, probe_size);
+            sceKernelReleaseDirectMemory(probe_physical, probe_size);
+            return 0;
+        }
+
+        size_t supported = ProbeAliasAt(scratch, bytes, probe_physical, 0x1000);
+        if (supported == 0) {
+            supported = ProbeAliasAt(scratch, bytes, probe_physical, page_size);
+        }
+        if (supported == 0) {
+            ProbeUnfixedAlias(scratch, bytes, probe_physical);
+        }
+        sceKernelMunmap(scratch, probe_size);
+        sceKernelMunmap(probe_base, probe_size);
+        sceKernelReleaseDirectMemory(probe_physical, probe_size);
+        return supported;
+    }
+
+    // Maps one alias of step bytes at scratch+step and proves both views are the same physical
+    // bytes. Returns step when the kernel accepted the alias, 0 otherwise.
+    size_t ProbeAliasAt(void* scratch, u8* bytes, off_t probe_physical, size_t step) {
+        auto* wanted = static_cast<u8*>(scratch) + step;
+        void* alias = wanted;
+        const int result = sceKernelMapDirectMemory(&alias, step,
+                                                    prot_cpu_read | prot_cpu_write, map_fixed,
+                                                    probe_physical + static_cast<off_t>(step),
+                                                    step);
+        if (result != 0) {
+            LOG_INFO(HW_Memory,
+                     "PS4 fastmem: probe step {}KiB-fixed-map failed: {:#x} (got {}, wanted {})",
+                     step >> 10, static_cast<u32>(result), static_cast<const void*>(alias),
+                     static_cast<const void*>(wanted));
+            return 0;
+        }
+        if (alias != wanted) {
+            LOG_INFO(HW_Memory, "PS4 fastmem: probe step {}KiB-fixed-map landed at {}, wanted {}",
+                     step >> 10, static_cast<const void*>(alias),
+                     static_cast<const void*>(wanted));
+            sceKernelMunmap(alias, step);
+            return 0;
+        }
+        // Both directions must be the same physical bytes; a private copy would fail this.
+        auto* page = static_cast<u8*>(alias);
+        page[0] = 0xAB;
+        const bool forward = bytes[step] == 0xAB;
+        bytes[step] = 0xCD;
+        const bool backward = page[0] == 0xCD;
+        sceKernelMunmap(alias, step);
+        if (!forward || !backward) {
+            LOG_INFO(HW_Memory,
+                     "PS4 fastmem: probe step {}KiB-alias not shared (write={}, read={})",
+                     step >> 10, forward, backward);
+            return 0;
+        }
+        return step;
+    }
+
+    // A rejected FIXED flag and a rejected granularity are different problems: only the second one
+    // is fixed by using 16 KiB groups. Diagnostic only, no alias is trusted from this.
+    void ProbeUnfixedAlias(void* scratch, u8* bytes, off_t probe_physical) {
+        void* alias = nullptr;
+        const int result = sceKernelMapDirectMemory(&alias, 0x1000,
+                                                    prot_cpu_read | prot_cpu_write, 0,
+                                                    probe_physical + 0x1000, 0x1000);
+        LOG_INFO(HW_Memory, "PS4 fastmem: probe non-fixed 4KiB map: {:#x} at {}",
+                 static_cast<u32>(result), static_cast<const void*>(alias));
+        if (result != 0 || alias == nullptr) {
+            return;
+        }
+        const auto address = reinterpret_cast<uintptr_t>(alias);
+        const auto begin = reinterpret_cast<uintptr_t>(scratch);
+        if (address >= begin && address < begin + 0x10000) {
+            LOG_INFO(HW_Memory, "PS4 fastmem: probe non-fixed alias shared={}",
+                     static_cast<u8*>(alias)[0] == bytes[0x1000]);
+        }
+        sceKernelMunmap(alias, 0x1000);
     }
 
     ~Impl() {
+        if (virtual_base) {
+            sceKernelMunmap(virtual_base, virtual_reserved_size);
+        }
         sceKernelMunmap(backing_base, allocated_size);
         sceKernelReleaseDirectMemory(physical, allocated_size);
     }
 
+    void Map(size_t virtual_offset, size_t host_offset, size_t length, MemoryPermission perms) {
+        if (!virtual_base || length == 0) {
+            return;
+        }
+        // An alias that is not aligned in both spaces cannot be expressed without exposing bytes
+        // the guest did not map, so withdraw the groups it touches and let the fault path handle
+        // them. A host range outside our own direct-memory block can never be aliased either.
+        if ((virtual_offset % alias_granularity) != 0 ||
+            (host_offset % alias_granularity) != 0 || (length % alias_granularity) != 0 ||
+            host_offset >= allocated_size || length > allocated_size - host_offset) {
+            PoisonGroups(virtual_offset, length);
+            return;
+        }
+        int prot = prot_cpu_read;
+        if ((static_cast<u32>(perms) & static_cast<u32>(MemoryPermission::Write)) != 0) {
+            prot |= prot_cpu_write;
+        }
+        void* address = virtual_base + virtual_offset;
+        const int result = sceKernelMapDirectMemory(&address, length, prot, map_fixed,
+                                                    physical + static_cast<off_t>(host_offset),
+                                                    alias_granularity);
+        if (result != 0 || address != virtual_base + virtual_offset) {
+            // The JIT reads this arena without consulting the page table, so a hole here is a
+            // wrong access, not a slow one. Stop trusting the alias for every later process.
+            Common::PS4Diagnostics::fastmem_usable.store(false);
+            LOG_CRITICAL(HW_Memory, "PS4 fastmem: mapping {} KiB at arena+{:#x} failed: {:#x}",
+                          length >> 10, virtual_offset, static_cast<u32>(result));
+        } else {
+            Common::PS4Diagnostics::fastmem_aliased_bytes.fetch_add(length);
+        }
+    }
+
+    void Unmap(size_t virtual_offset, size_t length) {
+        if (!virtual_base || length == 0) {
+            return;
+        }
+        // An unaligned unmap cannot be subtracted from an alias that covers more than it asks for,
+        // so withdraw every group it touches. The neighbours fall back to the checked path and are
+        // re-aliased the next time an aligned mapping covers them.
+        if ((virtual_offset % alias_granularity) != 0 || (length % alias_granularity) != 0) {
+            PoisonGroups(virtual_offset, length);
+            return;
+        }
+        // Drop the alias and immediately put the guard reservation back, so the hole cannot be
+        // handed to an unrelated mapping between the two calls.
+        const size_t begin = virtual_offset;
+        const size_t end = virtual_offset + length;
+        void* address = virtual_base + begin;
+        sceKernelMunmap(address, end - begin);
+        void* reserved = address;
+        int result = sceKernelReserveVirtualRange(&reserved, end - begin, map_fixed,
+                                                  alias_granularity);
+        if (result != 0) {
+            reserved = address;
+            result = sceKernelReserveVirtualRange(&reserved, end - begin, 0, alias_granularity);
+        }
+        if (result != 0 || reserved != address) {
+            LOG_CRITICAL(HW_Memory, "PS4 fastmem: guard restore at arena+{:#x} failed: {:#x}",
+                          begin, static_cast<u32>(result));
+        }
+    }
+
+    void Protect(size_t virtual_offset, size_t length, bool read, bool write, bool execute) {
+        if (!virtual_base || length == 0) {
+            return;
+        }
+        if ((virtual_offset % alias_granularity) != 0 || (length % alias_granularity) != 0) {
+            // A permission change inside one alias group cannot be represented: the group maps one
+            // contiguous physical run with a single protection. Withdraw it.
+            PoisonGroups(virtual_offset, length);
+            return;
+        }
+        int prot = 0;
+        if (read) {
+            prot |= prot_cpu_read;
+        }
+        if (write) {
+            // The guest never gets a write-only page; a write implies read on the host.
+            prot |= prot_cpu_read | prot_cpu_write;
+        }
+        if (execute) {
+            prot |= prot_cpu_execute;
+        }
+        const size_t begin = virtual_offset;
+        const size_t end = virtual_offset + length;
+        const int result = sceKernelMprotect(virtual_base + begin, end - begin, prot);
+        if (result != 0) {
+            LOG_CRITICAL(HW_Memory, "PS4 fastmem: protect at arena+{:#x} failed: {:#x}", begin,
+                          static_cast<u32>(result));
+        }
+    }
+
     u8* backing_base{};
+    u8* virtual_base{};
 
 private:
+    // Withdraw every alias group that overlaps a range the arena cannot express (unaligned guest
+    // mapping, permission change inside one group, host range outside direct memory). Each group
+    // becomes a guard reservation again, so the JIT takes one fault there and recompiles that
+    // access through the checked page table. Leaving the old alias in place would silently serve
+    // the wrong physical bytes, which is worse than being slow.
+    void PoisonGroups(size_t virtual_offset, size_t length) {
+        if (!virtual_base || length == 0 || virtual_offset >= virtual_reserved_size) {
+            return;
+        }
+        const size_t begin = virtual_offset & ~(alias_granularity - 1);
+        const size_t requested_end =
+            length > virtual_reserved_size - virtual_offset ? virtual_reserved_size
+                                                            : virtual_offset + length;
+        const size_t end = (std::min)(AlignUp(requested_end, alias_granularity),
+                                      virtual_reserved_size);
+        if (end <= begin) {
+            return;
+        }
+        void* address = virtual_base + begin;
+        const size_t size = end - begin;
+        // Dropping protection is enough to make every byte fault into the checked path and leaves
+        // the reservation and its physical pages untouched. A later aligned Map() replaces the
+        // group anyway, so this is the cheap withdraw.
+        int result = sceKernelMprotect(address, size, 0);
+        if (result != 0) {
+            // If the kernel will not drop protection on that alias, withdraw the mapping itself.
+            sceKernelMunmap(address, size);
+            // Put a reservation back immediately so the hole cannot be handed to an unrelated
+            // mapping between the unmap and the next guest mapping.
+            void* reserved = address;
+            result = sceKernelReserveVirtualRange(&reserved, size, map_fixed, alias_granularity);
+            if (result != 0 || reserved != address) {
+                reserved = address;
+                result = sceKernelReserveVirtualRange(&reserved, size, 0, alias_granularity);
+            }
+            if (result != 0 || reserved != address) {
+                LOG_CRITICAL(HW_Memory, "PS4 fastmem: guard restore at arena+{:#x} failed: {:#x}",
+                              begin, static_cast<u32>(result));
+            }
+        }
+        Common::PS4Diagnostics::fastmem_holes_bytes.fetch_add(size);
+    }
+
+    // Direct-memory allocation unit. The guest's own pages are 4 KiB; see alias_granularity.
+    static constexpr size_t page_size = 0x4000;
+    // Granularity for aliasing one guest page into the arena. The startup probe raises this to
+    // 4 KiB when the kernel accepts it; fastmem then aliases 4 KiB guest pages 1:1.
+    size_t alias_granularity{page_size};
+    static constexpr int prot_cpu_read = 0x1;
+    static constexpr int prot_cpu_write = 0x2;
+    static constexpr int prot_cpu_execute = 0x4;
+    static constexpr int map_fixed = 0x10;
+
+    size_t backing_size{};
+    size_t virtual_size{};
+    size_t virtual_reserved_size{};
     off_t physical{};
     size_t allocated_size{};
 };
@@ -755,8 +1132,9 @@ HostMemory::HostMemory(size_t backing_size_, size_t virtual_size_)
     , virtual_size(virtual_size_)
 {
 #if defined(__OPENORBIS__)
-    impl = std::make_unique<Impl>(backing_size);
+    impl = std::make_unique<Impl>(backing_size, virtual_size);
     backing_base = impl->backing_base;
+    virtual_base = impl->Init() ? impl->virtual_base : nullptr;
 #elif defined(__managarm__)
     LOG_WARNING(HW_Memory, "Platform doesn't support fastmem");
     backing_base = static_cast<u8*>(mmap(nullptr, backing_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -826,7 +1204,18 @@ HostMemory& HostMemory::operator=(HostMemory&& other) noexcept {
 }
 
 void HostMemory::Map(size_t virtual_offset, size_t host_offset, size_t length, MemoryPermission perms, bool separate_heap) {
-#if !(defined(__OPENORBIS__) || defined(__managarm__))
+#if defined(__OPENORBIS__)
+    // Unaligned mappings are not aliased; they keep the checked page-table path. Do not assert:
+    // the software path has always accepted them and the alias is an optimization, not a contract.
+    if (length == 0 || !virtual_base || !impl) {
+        return;
+    }
+    // Guest mappings above the 16 GiB arena deliberately keep using the software page table.
+    if (virtual_offset >= virtual_size || length > virtual_size - virtual_offset) {
+        return;
+    }
+    impl->Map(virtual_offset, host_offset, length, perms);
+#elif !defined(__managarm__)
     ASSERT(virtual_offset % PageAlignment == 0);
     ASSERT(host_offset % PageAlignment == 0);
     ASSERT(length % PageAlignment == 0);
@@ -840,7 +1229,15 @@ void HostMemory::Map(size_t virtual_offset, size_t host_offset, size_t length, M
 }
 
 void HostMemory::Unmap(size_t virtual_offset, size_t length, bool separate_heap) {
-#if !(defined(__OPENORBIS__) || defined(__managarm__))
+#if defined(__OPENORBIS__)
+    if (length == 0 || !virtual_base || !impl) {
+        return;
+    }
+    if (virtual_offset >= virtual_size || length > virtual_size - virtual_offset) {
+        return;
+    }
+    impl->Unmap(virtual_offset, length);
+#elif !defined(__managarm__)
     ASSERT(virtual_offset % PageAlignment == 0);
     ASSERT(length % PageAlignment == 0);
     ASSERT(virtual_offset + length <= virtual_size);
@@ -852,7 +1249,18 @@ void HostMemory::Unmap(size_t virtual_offset, size_t length, bool separate_heap)
 }
 
 void HostMemory::Protect(size_t virtual_offset, size_t length, MemoryPermission perm) {
-#if !(defined(__OPENORBIS__) || defined(__managarm__))
+#if defined(__OPENORBIS__)
+    if (length == 0 || !virtual_base || !impl) {
+        return;
+    }
+    if (virtual_offset >= virtual_size || length > virtual_size - virtual_offset) {
+        return;
+    }
+    const bool read = (static_cast<u32>(perm) & static_cast<u32>(MemoryPermission::Read)) != 0;
+    const bool write = (static_cast<u32>(perm) & static_cast<u32>(MemoryPermission::Write)) != 0;
+    const bool execute = (static_cast<u32>(perm) & static_cast<u32>(MemoryPermission::Execute)) != 0;
+    impl->Protect(virtual_offset, length, read, write, execute);
+#elif !defined(__managarm__)
     ASSERT(virtual_offset % PageAlignment == 0);
     ASSERT(length % PageAlignment == 0);
     ASSERT(virtual_offset + length <= virtual_size);

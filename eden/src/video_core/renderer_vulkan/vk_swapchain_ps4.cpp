@@ -122,6 +122,7 @@ void Swapchain::Create(VkSurfaceKHR_T* surface_, u32 width_, u32 height_) {
     is_outdated = false;
     is_suboptimal = false;
     ps4 = std::make_unique<PS4State>(device.GetLogical());
+    ps4->gpu_flips = Common::PS4Diagnostics::gpu_flips;
     ps4->video = sceVideoOutOpen(0xff, 0, 0, nullptr);
     if (ps4->video < 0) {
         LOG_ERROR(Render_Vulkan, "PS4 VideoOut open failed: {:#x}", u32(ps4->video));

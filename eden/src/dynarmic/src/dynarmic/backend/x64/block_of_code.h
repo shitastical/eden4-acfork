@@ -219,6 +219,10 @@ private:
     uint64_t ps4_window_ns = 0;
     uint64_t ps4_protect_calls = 0;
     uint64_t ps4_windows = 0;
+    // Per cache generation: what the last clear actually cost. ps4_windows is cumulative for the life
+    // of the process, so dividing a generation's used bytes by it understated the per-block cost.
+    uint64_t ps4_blocks_gen = 0;
+    uint64_t ps4_gen_ns = 0;
     uint64_t ps4_translate_ns = 0;
     uint64_t ps4_optimize_ns = 0;
     uint64_t ps4_clears = 0;

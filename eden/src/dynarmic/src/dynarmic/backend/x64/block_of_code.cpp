@@ -267,6 +267,8 @@ bool BlockOfCode::HasHostFeature(HostFeature feature) const noexcept {
 void BlockOfCode::PreludeComplete() {
     prelude_complete = true;
     code_begin = getCurr();
+    // The prelude's constants are referenced by prelude code that survives every cache clear.
+    constant_pool.MarkPreludeEnd();
     ClearCache();
     DisableWriting();
 }
@@ -290,8 +292,11 @@ void BlockOfCode::EnableWriting() {
 void BlockOfCode::DisableWriting() {
 #ifdef __OPENORBIS__
     if (ps4_writing) {
-        ps4_window_ns += NowNs() - ps4_window_start_ns;
+        const uint64_t window_ns = NowNs() - ps4_window_start_ns;
+        ps4_window_ns += window_ns;
+        ps4_gen_ns += window_ns;
         ps4_windows++;
+        ps4_blocks_gen++;
     }
     ps4_writing = false;
     if (!g_ps4_code_rwx)
@@ -413,17 +418,31 @@ void BlockOfCode::ClearCache() {
     ASSERT(prelude_complete);
 #ifdef __OPENORBIS__
     ps4_clears++;
-    // A clear throws away every translation, so the blocks compiled since the last one are the work
-    // the guest has to pay for a second time if it re-enters that code. Logged here (not only in the
-    // periodic stats) so a run shows what each clear cost; blocks are cumulative, so the per-clear
-    // figure is the difference between two of these lines.
-    if (ps4_windows != 0) {
-        LOG_INFO(Core, "PS4 JIT {}: cache clear {} with {} blocks live",
-                 static_cast<const void*>(getCode()), ps4_clears, ps4_windows);
+    // A clear throws away every translation, so the blocks compiled since the last one are exactly
+    // the work the guest pays for a second time. Both figures are per generation: dividing a
+    // generation's used bytes by the cumulative block count (as this line used to) made the reported
+    // cost per block fall by more than half over a run, which hid the real cost of a clear.
+    const size_t used = maxSize_ - SpaceRemaining();
+    if (ps4_blocks_gen != 0) {
+        LOG_INFO(Core,
+                 "PS4 JIT {}: cache clear {}: {} blocks this generation, {} KiB used ({:.1f}% of {}), "
+                 "{} bytes/block, {:.1f} ms emitting ({:.0f} us/block)",
+                 static_cast<const void*>(getCode()), ps4_clears, ps4_blocks_gen, used / 1024,
+                 100.0 * static_cast<double>(used) / static_cast<double>(maxSize_),
+                 maxSize_ / (1024 * 1024), used / ps4_blocks_gen,
+                 static_cast<double>(ps4_gen_ns) / 1e6,
+                 static_cast<double>(ps4_gen_ns) / static_cast<double>(ps4_blocks_gen) / 1e3);
     }
+    // Every translation is gone, so the constants those translations placed are dead. The pool is a
+    // fixed region inside the cache, and it was append-only for the whole process: `constant_info`
+    // kept every constant the guest ever emitted and `insertion_point` walked toward the pool's end,
+    // where a write lands in generated code. Only the prelude's constants survive the clear.
+    constant_pool.Clear();
     // The guest asked for an instruction cache flush. Every translation is discarded, so the
     // sampler's host to guest block map has to go with them.
     ps4_sampler_reset_blocks();
+    ps4_blocks_gen = 0;
+    ps4_gen_ns = 0;
 #endif
     SetCodePtr(code_begin);
 }

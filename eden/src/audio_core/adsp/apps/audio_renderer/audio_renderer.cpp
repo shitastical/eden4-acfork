@@ -125,7 +125,18 @@ void AudioRenderer::CreateSinkStreams() {
         std::string name{fmt::format("ADSP_RenderStream-{}", i)};
         streams[i] =
             sink.AcquireSinkStream(system, channels, name, ::AudioCore::Sink::StreamType::Render);
+#ifdef __OPENORBIS__
+        // SinkStream::WaitFreeSpace gives up after 7 ms when queued_buffers >= max_queue_size, and
+        // then lets the command list run anyway. The PS4 sink keeps two buffers of lead ahead of the
+        // device, so a ring of 4 leaves the queue sitting at the limit permanently: every ADSP command
+        // list paid the full 7 ms. Measured on PS4: 1021 KReadableEvent waits per 10 s at 7.09 ms
+        // average, i.e. ~66% of every frame, and waits-per-frame tracked audio buffers-per-frame
+        // (3.96 vs 3.9 at 24 fps). A ring larger than any per-frame burst lets the ADSP acknowledge
+        // immediately; playback pacing stays with the sink's own lead, so this adds no latency.
+        streams[i]->SetRingSize(32);
+#else
         streams[i]->SetRingSize(4);
+#endif
     }
 }
 
@@ -194,15 +205,61 @@ void AudioRenderer::Main(std::stop_token stop_token) {
                     max_time = (std::min)(command_buffer.time_limit, max_time);
                     command_list_processor.SetProcessTimeMax(max_time);
 
+#ifdef __OPENORBIS__
+                    const auto ps4_wait_start = std::chrono::steady_clock::now();
+#endif
                     if (index == 0) {
                         streams[index]->WaitFreeSpace(stop_token);
                     }
+#ifdef __OPENORBIS__
+                    const auto ps4_process_start = std::chrono::steady_clock::now();
+#endif
 
                     // Process the command list
                     {
                         render_times_taken[index] =
                             command_list_processor.Process(index) - start_time;
                     }
+#ifdef __OPENORBIS__
+                    // Split the ADSP's time between waiting for the sink and actually running the
+                    // guest's render command list. The game blocks on this thread's reply, so a
+                    // 7 ms average here is either our flow control or the guest's own mixer, and
+                    // the aggregate frame numbers cannot tell those apart.
+                    if (index == 0) {
+                        struct Ps4AdspStats {
+                            u64 calls{};
+                            u64 wait_us{};
+                            u64 process_us{};
+                            std::chrono::steady_clock::time_point last{
+                                std::chrono::steady_clock::now()};
+                        };
+                        static Ps4AdspStats stats{};
+                        const auto ps4_done = std::chrono::steady_clock::now();
+                        stats.calls++;
+                        stats.wait_us += static_cast<u64>(
+                            std::chrono::duration_cast<std::chrono::microseconds>(
+                                ps4_process_start - ps4_wait_start)
+                                .count());
+                        stats.process_us += static_cast<u64>(
+                            std::chrono::duration_cast<std::chrono::microseconds>(ps4_done -
+                                                                                 ps4_process_start)
+                                .count());
+                        if (ps4_done - stats.last >= std::chrono::seconds{10}) {
+                            const double per_call =
+                                stats.calls != 0 ? 1.0 / static_cast<double>(stats.calls) : 0.0;
+                            LOG_INFO(Service_Audio,
+                                     "PS4 ADSP render: {} lists, {:.2f} ms/list waiting for sink "
+                                     "space, {:.2f} ms/list processing, {:.0f} us wait, {:.0f} us "
+                                     "process",
+                                     stats.calls,
+                                     static_cast<double>(stats.wait_us) / 1000.0 * per_call,
+                                     static_cast<double>(stats.process_us) / 1000.0 * per_call,
+                                     static_cast<double>(stats.wait_us) * per_call,
+                                     static_cast<double>(stats.process_us) * per_call);
+                            stats = Ps4AdspStats{};
+                        }
+                    }
+#endif
 
                     const auto end_time{system.CoreTiming().GetGlobalTimeUs().count()};
 

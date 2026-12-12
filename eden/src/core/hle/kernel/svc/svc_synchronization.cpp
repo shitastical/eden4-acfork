@@ -112,6 +112,11 @@ Result WaitSynchronization(Core::System& system, int32_t* out_index, u64 user_ha
                                             .count());
         Common::PS4Diagnostics::NoteGuestWait(
             us, num_handles > 0 && objs[0] != nullptr ? objs[0]->GetTypeName() : "none");
+        // Same wait, attributed to the guest thread that parked: tells a main thread that gates a
+        // frame apart from a worker or audio thread that simply has nothing to do.
+        const auto* ps4_waiting_thread = GetCurrentThreadPointer(system.Kernel());
+        Common::PS4Diagnostics::NoteGuestWaitThread(
+            us, ps4_waiting_thread != nullptr ? ps4_waiting_thread->GetId() : 0, nullptr);
     }
 #endif
 

@@ -11,6 +11,64 @@ fixed and documented in [Run G](#run-g--the-code-cache-regression). The tree is 
 the standalone `eden4-acfork` package described in
 [its own section](#this-fork-eden4-acfork).
 
+> **Upload rule, read before touching the console.** Only the two package names
+> this project owns may be written, and only through `eden/ps4/upload-pkg.sh`.
+> See [The `/data/pkg` overwrite](#the-datapkg-overwrite--incident-and-rule).
+
+## The `/data/pkg` overwrite — incident and rule
+
+**2026-11-17.** While uploading a test build, the helper used for the upload
+listed `/data/pkg/` on the console and wrote the Animal Crossing package to
+*every* `.pkg` entry in that listing — 32 files — instead of the two package
+names this project owns. Nothing was deleted: every filename survived. But 30
+unrelated installers then contained ACNH bytes.
+
+Only `/data/pkg` was involved. It holds installer copies, so an already-installed
+title still runs; no installed app, save, HEN, GoldHEN or plugin was touched.
+
+Recovered from local copies and verified by size on the console:
+
+| File | Bytes |
+|---|---|
+| `DawnStation-v01.42.pkg` | 245,497,856 |
+| `DuckStation-v00.03.pkg` | 59,441,152 |
+| `RPCS3.PORT.FOR.PS4.v0.40.pkg` | 138,936,320 |
+| `Bluetooth-Audio-2.7.5.pkg` | 6,619,136 |
+| `IV0000-GOLD00064_00-GOLDENEYE6400000.pkg` | 34,734,080 |
+| `UP0000-HALO00001_00-HALOCEPS4PORT000-A0100-V0101.pkg` | 28,508,160 |
+| `IV0000-SOHP00001_00-SHIPOFHARKINIAN0.pkg` | 46,596,096 |
+| `Eden4-01.00.pkg` | 65,536,000 |
+| `IV0000-CBFD00064_00-CONKERRECOMPPS40.pkg` | 123,994,112 |
+| `IV0000-TSHP00001_00-TWOSHIPHARKINIAN.pkg` | 35,586,048 |
+| `CUSA34954_PINBALL_FX_FXDv1.00_[FW900].pkg` | 5,565,317,120 |
+
+Not recovered, no local copy exists (owner will re-download): `cod4_update.pkg`,
+`DolphinLab-v04.19.pkg`, `EmuSuNi-v00.24.pkg`,
+`EP0001-CUSA64002_00-0000000000000001.pkg`, `HENkaku-v01.17.pkg`,
+`IV0000-ETTR00001_00-ETTERNA000000000.pkg`,
+`IV0000-PSNK00015_00-PSNOKIAMETALSLUG.pkg`, `JobeesLair-PS4-1.0.2-Fix.pkg`,
+`M33-v1.04.pkg`, `mw2_update.pkg`, `mw3_update.pkg`, `waw_update.pkg`,
+`Pinball.FX3.Update.v1.19-CUSA04915.pkg`, `RetroArchV-PS4-v0.1.8.pkg`,
+`Sonic3AIR-PS4-v26.08.15.0-r1.pkg`,
+`UP0001-CUSA64001_00-0000000000000001.pkg`,
+`UP0002-CUSA04226_00-MARVELULTONE2015-A0101-V0100-[DLPSGAME.COM].pkg`.
+
+**Cleanup, same day:** the 17 files above were deleted from `/data/pkg` at the
+owner's request — each held the ACNH package by then, so the name was all that
+was left of them. The desktop file `pkg.txt` lists them for re-download.
+
+### The rule
+
+1. `eden/ps4/upload-pkg.sh` is the only supported way to put a build on the
+   console. Its destinations are hardcoded to `Animal Crossing New Horizons.pkg`
+   and `AnimalCrossing-PS4.pkg`. It never lists the remote directory.
+2. Never derive a destination from remote state. A writer that loops over a
+   directory listing will eventually write to entries it did not create.
+3. A new destination is added to the array in that script, deliberately, in the
+   commit that needs it — never discovered at upload time.
+4. The script refuses anything that is not a PS4 package (magic `\x7fCNT`) and
+   prints the remote size back, so a wrong or truncated write is visible at once.
+
 ## The console
 
 | Fact | Value |
@@ -1828,3 +1886,49 @@ presented a frame: twelve consecutive heartbeats reported `game 0.0 fps`, and th
 `Unmapped Write32` errors. The change is reverted. Invalidating by host code range is not sufficient
 with this emitter; the remaining fix has to preserve every live transfer into the reused bytes or
 avoid overwriting them entirely.
+
+## Plan implementation (2026-11-17)
+
+The code for the full-speed plan is now in the tree. It has not been run on the
+console: this environment has no Orbis SDK (`/opt/pacbrew/ps4/openorbis` is
+missing) and no reachable console, so no PS4 compile, package, install or
+baseline exists for these changes. What was verified is the native Dynarmic
+harness: 168 zstd runs and the torture matrix, zero failures. The harness gained
+a `--mode=fastmem` that maps the guest base into an identity arena and exercises
+the direct load/store path; it is evidence for the mechanism, not for the PS4
+`sceKernelMapDirectMemory` alias.
+
+What changed, in measurement order:
+
+1. **Fastmem (Phase 1, default off).** `host_memory.cpp` reserves a 16 GiB
+   virtual arena and aliases 16 KiB-aligned guest mappings into it at
+   `guest VA - 0x80000000`; unaligned or above-arena mappings keep the software
+   page table. `device_memory.cpp` reserves 16 GiB of VA, `settings.cpp` gates
+   the flag, and `arm_dynarmic_64.cpp` uses 34 bits with exclusive fastmem off.
+   `ps4.ini` gets `fastmem=0`; flip it only for the A/B run.
+2. **JIT diagnostics (Phase 2).** Every true cache clear now logs used KiB,
+   percent of the cache, bytes per block and emitter milliseconds, so the next
+   log says whether 64 MiB was actually exhausted or the clear came from a
+   guest flush. Reuse of blocks across guest flushes was already present.
+   Cold-block eviction is not implemented: Dynarmic's code cache is a single
+   bump allocator with absolute references, so a sub-range reclaim cannot be
+   made safe without unlinking every inbound patch, fast-dispatch and RSB entry.
+3. **Pipelines (Phase 3).** The default PS4 worker pool is capped at three
+   instead of seven, leaving the guest cores alone. The Vulkan driver pipeline
+   cache is written to `vulkan_pipelines.bin.tmp` and renamed over the live
+   file; a failed write now removes only the temp file, so the last good cache
+   is never deleted. Shader translation on the render thread is unchanged:
+   doing it on a worker needs a byte-exact guest-memory snapshot, and the
+   current environment reads that memory lazily.
+4. **Audio (Phase 4).** `ps4_sink.cpp` now has a producer thread that calls
+   `ProcessAudioOutAndRender` and a consumer thread that calls
+   `sceAudioOutOutput`. The producer may run two 512-frame buffers ahead
+   (~21 ms), so the guest ADSP gets its buffers back without waiting for the
+   device; the consumer falls back to silence after 50 ms without a buffer.
+   The queue stays bounded at eight guest buffers.
+
+Console gates, in order: (1) `fastmem=1` airport/bridge/save A/B with no wrong
+access; (2) read the new cache-clear lines and only then decide if eviction is
+worth the risk; (3) new-area first-use check in `PS4 pipelines` plus a
+power-cut-during-flush check; (4) speech-scene audio listen with frame times.
+Phase 5 is the acceptance table in `ACNH-FULL-SPEED-PLAN.md`.

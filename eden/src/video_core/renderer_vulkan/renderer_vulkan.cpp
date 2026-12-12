@@ -208,7 +208,9 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 #ifdef __OPENORBIS__
     const auto frame_number = ++Common::PS4Diagnostics::composites;
     Common::PS4Diagnostics::stage = "applet capture";
-    if (frame_number <= 3) {
+    // First frames name the boot/loading layer; the periodic line proves what the game itself
+    // renders once it is in gameplay (handheld asks for 1280x720, docked for 1920x1080).
+    if (frame_number <= 3 || frame_number % 300 == 0) {
         LOG_INFO(Render_Vulkan, "PS4 composite {}: {} guest layers", frame_number, framebuffers.size());
         for (const auto& fb : framebuffers) {
             LOG_INFO(Render_Vulkan, "PS4 guest layer: {}x{}, stride={}, format={}",

@@ -31,6 +31,14 @@ public:
 
     Xbyak::Address GetConstant(BlockOfCode& code, const Xbyak::AddressFrame& frame, u64 lower, u64 upper = 0);
 
+    /// Marks the constants the prelude keeps referencing for the life of the process. Everything the
+    /// prelude placed is below this mark and survives Clear().
+    void MarkPreludeEnd() { prelude_end = insertion_point; }
+
+    /// Reclaims everything the compiled blocks added. Only valid once the code that referenced those
+    /// constants has been discarded (a full cache clear); the prelude's constants are kept.
+    void Clear();
+
 private:
     static constexpr size_t align_size = 16;  // bytes
 
@@ -46,6 +54,7 @@ private:
     ::Common::unordered_map<ConstantT, void*, ConstantHash> constant_info;
     std::span<ConstantT> pool;
     std::size_t insertion_point;
+    std::size_t prelude_end{0};
 };
 
 }  // namespace Dynarmic::Backend::X64

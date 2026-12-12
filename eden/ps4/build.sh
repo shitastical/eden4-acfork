@@ -10,7 +10,11 @@ STAGE="$BUILD/stage"
 OUT="$PS4_BUILD_ROOT/out"
 
 NAME="eden4-acfork"
-VERSION="${EDEN4_VERSION:-01.00}"   # PKG version, XX.YY
+# PKG version, XX.YY. Pinned to 01.00: a new build is installed by deleting the app first, so a
+# package is never an upgrade over the previous one and a changing version buys nothing. The
+# runtime "PS4 build: <date> <time>" line is what identifies which binary is actually installed.
+VERSION="${EDEN4_VERSION:-01.00}"
+printf 'Package version: %s\n' "$VERSION"
 # This fork is its own application, not a replacement for Eden4: CUSA23260 is free to use and
 # never collides with EDEN00002, so both can be installed at once. The ACNH tail of the game's
 # own title id (01006F8002326000) is what the digits spell. make-pkg.sh requires AAAA99999.

@@ -4,11 +4,14 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <memory>
 #include <span>
 #include <vector>
+
+#include "common/logging.h"
 
 #include "audio_core/audio_core.h"
 #include "audio_core/common/common.h"
@@ -238,11 +241,52 @@ void SinkStream::WaitFreeSpace(std::stop_token stop_token) {
         return paused || queued_buffers < max_queue_size;
     };
 
+#ifdef __OPENORBIS__
+    // The one number that says whether the 7 ms average the guest pays per render command is this
+    // wait or the command list itself: the queue depth at entry, and how often the timeout expired.
+    const u32 ps4_depth = queued_buffers.load();
+    const auto ps4_start = std::chrono::steady_clock::now();
+#endif
+
     release_cv.wait_for(lk, std::chrono::milliseconds(7), can_continue);
 
     if (queued_buffers > max_queue_size + 3) {
         release_cv.wait(lk, stop_token, can_continue);
     }
+
+#ifdef __OPENORBIS__
+    {
+        struct Ps4SinkWaitStats {
+            u64 calls{};
+            u64 capped{};
+            u64 total_us{};
+            u64 depth_sum{};
+            u32 depth_max{};
+            std::chrono::steady_clock::time_point last{
+                std::chrono::steady_clock::now()};
+        };
+        static Ps4SinkWaitStats stats{};
+        const auto ps4_end = std::chrono::steady_clock::now();
+        const u64 us = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::microseconds>(ps4_end - ps4_start).count());
+        stats.calls++;
+        stats.total_us += us;
+        stats.depth_sum += ps4_depth;
+        stats.depth_max = std::max(stats.depth_max, ps4_depth);
+        if (us >= 6900) {
+            stats.capped++;
+        }
+        if (ps4_end - stats.last >= std::chrono::seconds{10}) {
+            LOG_INFO(Audio_Sink,
+                     "PS4 sink wait: {} calls, {:.2f} ms/call, {} at the 7 ms cap, queue depth "
+                     "{:.1f} avg {} max, ring {}",
+                     stats.calls, static_cast<double>(stats.total_us) / 1000.0 / stats.calls,
+                     stats.capped, static_cast<double>(stats.depth_sum) / stats.calls,
+                     stats.depth_max, max_queue_size);
+            stats = Ps4SinkWaitStats{};
+        }
+    }
+#endif
 }
 
 void SinkStream::SignalPause() {

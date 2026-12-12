@@ -27,6 +27,10 @@
 #include "common/settings.h"
 #include "common/time_zone.h"
 
+#if defined(__OPENORBIS__)
+#include "common/ps4_diagnostics.h"
+#endif
+
 #if defined(__linux__ ) && defined(ARCHITECTURE_arm64)
 #include <unistd.h>
 #endif
@@ -180,7 +184,10 @@ bool IsGPUFenceBehaviorAccurate() {
 
 bool IsFastmemEnabled() {
 #ifdef __OPENORBIS__
-    return false;
+    // The arena is only usable when HostMemory actually reserved it; the diagnostic switch is
+    // the rollback path that restores software page tables without rebuilding the package.
+    return Common::PS4Diagnostics::fastmem.load() &&
+           Common::PS4Diagnostics::fastmem_usable.load();
 #else
     if (values.cpu_accuracy.GetValue() == Settings::CpuAccuracy::Debugging)
         return bool(values.cpuopt_fastmem);

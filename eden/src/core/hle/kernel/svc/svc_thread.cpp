@@ -4,6 +4,10 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#ifdef __OPENORBIS__
+#include <chrono>
+#include "common/ps4_diagnostics.h"
+#endif
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -128,8 +132,26 @@ void SleepThread(Core::System& system, s64 ns) {
         }
 
         // Sleep.
+#ifdef __OPENORBIS__
+        // Guest idle that never reaches svcWaitSynchronization: a poll loop that sleeps for a
+        // millisecond at a time is invisible to the wait histogram and looks like guest CPU work
+        // from the outside. Time it and attribute it to the sleeping thread.
+        const auto ps4_sleep_start = std::chrono::steady_clock::now();
+#endif
         // NOTE: Nintendo does not check the result of this sleep.
         static_cast<void>(GetCurrentThread(kernel).Sleep(kernel, timeout));
+#ifdef __OPENORBIS__
+        {
+            const u64 ps4_sleep_us =
+                static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - ps4_sleep_start)
+                                     .count());
+            const auto* const ps4_sleeping_thread = GetCurrentThreadPointer(kernel);
+            Common::PS4Diagnostics::NoteGuestSleep(
+                ps4_sleep_us,
+                ps4_sleeping_thread != nullptr ? ps4_sleeping_thread->GetId() : 0);
+        }
+#endif
     } else if (yield_type == Svc::YieldType::WithoutCoreMigration) {
         KScheduler::YieldWithoutCoreMigration(kernel);
     } else if (yield_type == Svc::YieldType::WithCoreMigration) {

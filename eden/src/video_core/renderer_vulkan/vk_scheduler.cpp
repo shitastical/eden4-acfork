@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -15,6 +16,9 @@
 
 #include "common/settings.h"
 #include "common/thread.h"
+#ifdef __OPENORBIS__
+#include "common/ps4_diagnostics.h"
+#endif
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -305,7 +309,19 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
             // Perform the work, tracking whether the chunk was a submission
             // before executing.
             const bool has_submit = work->HasSubmit();
+#ifdef __OPENORBIS__
+            const auto record_start = std::chrono::steady_clock::now();
+#endif
             work->ExecuteAll(current_cmdbuf, current_upload_cmdbuf);
+#ifdef __OPENORBIS__
+            // Everything the frame asked the driver to do (draws, binds, barriers) is executed
+            // here, on this thread, so this is the one number that says how much of a slow frame
+            // is RADV recording command buffers rather than the GPU running them.
+            Common::PS4Diagnostics::NoteRecord(static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - record_start)
+                    .count()));
+#endif
 
             // If the chunk was a submission, reallocate the command buffer.
             if (has_submit) {
@@ -344,7 +360,19 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     InvalidateState();
 
     const u64 signal_value = master_semaphore->NextTick();
-    RecordWithUploadBuffer([signal_semaphore, wait_semaphore, signal_value,
+#ifdef __OPENORBIS__
+    // The upload command buffer only holds buffer copies that were reordered ahead of the frame
+    // (BufferCacheRuntime::CopyBuffer). When it holds none, submitting it is a whole empty command
+    // buffer plus a transfer→all-commands barrier that orders nothing — on a submission already
+    // measured at ~1.35 ms. Drop both, and count how often each case happens.
+    const bool has_upload_work = Common::PS4Diagnostics::upload_work_pending.exchange(false);
+    (has_upload_work ? Common::PS4Diagnostics::upload_submits_with_work
+                     : Common::PS4Diagnostics::upload_submits_empty)
+        .fetch_add(1, std::memory_order_relaxed);
+#else
+    constexpr bool has_upload_work = true;
+#endif
+    RecordWithUploadBuffer([signal_semaphore, wait_semaphore, signal_value, has_upload_work,
                             this](vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf) {
         static constexpr VkMemoryBarrier WRITE_BARRIER{
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -352,7 +380,9 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
             .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         };
-        upload_cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, WRITE_BARRIER);
+        if (has_upload_work) {
+            upload_cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, WRITE_BARRIER);
+        }
         upload_cmdbuf.End();
         cmdbuf.End();
 
@@ -361,8 +391,12 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         }
 
         std::scoped_lock lock{submit_mutex};
+#ifdef __OPENORBIS__
+        const auto submit_start = std::chrono::steady_clock::now();
+#endif
         switch (const VkResult result = master_semaphore->SubmitQueue(
-                    cmdbuf, upload_cmdbuf, signal_semaphore, wait_semaphore, signal_value)) {
+                    cmdbuf, has_upload_work ? &upload_cmdbuf : nullptr, signal_semaphore,
+                    wait_semaphore, signal_value)) {
         case VK_SUCCESS:
             // Log successful queue submission
             if (GPU::Logging::IsActive() &&
@@ -378,6 +412,12 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             vk::Check(result);
             break;
         }
+#ifdef __OPENORBIS__
+        Common::PS4Diagnostics::NoteSubmit(static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - submit_start)
+                .count()));
+#endif
     });
     chunk->MarkSubmit();
     DispatchWork();
@@ -417,6 +457,14 @@ void Scheduler::EndRenderPass()
 
         query_cache->CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, false);
         query_cache->NotifySegment(false);
+#ifdef __OPENORBIS__
+        // Every pass closes with one image barrier per attachment (up to 9), so a frame that opens a
+        // pass per draw pays for both the pass churn and the barrier count. Counted here rather
+        // than at the call sites so the deferred-clear paths are included.
+        Common::PS4Diagnostics::render_pass_ends.fetch_add(1, std::memory_order_relaxed);
+        Common::PS4Diagnostics::render_pass_barriers.fetch_add(num_renderpass_images,
+                                                               std::memory_order_relaxed);
+#endif
 
         Record([num_images = num_renderpass_images,
                        images = renderpass_images,

@@ -70,6 +70,23 @@ for g in guest/out/guest.bin guest/out_x1/guest.bin guest/out_x2/guest.bin; do
     done
 done
 
+# Fastmem: the same zstd workload through the direct load/store path. Identity mapping only;
+# the harness rejects --shuffle with this mode.
+for g in guest/out/guest.bin guest/out_x1/guest.bin guest/out_x2/guest.bin; do
+    for ra in "" "--noregalloc" "--nofreemoves" "--nor13"; do
+        for pair in "data/a.zst $EA" "data/b.zst $EB"; do
+            set -- $pair
+            out=$(timeout 120 ./build/harness --guest="$g" --mode=fastmem $ra \
+                --input="$1" --expect="$2" 2>&1 | grep -a 'mode=' | tail -1)
+            total=$((total + 1))
+            if ! echo "$out" | grep -q ' OK'; then
+                fail=$((fail + 1))
+                echo "FAIL: $g fastmem $ra $1 :: $out" | cut -c1-260
+            fi
+        done
+    done
+done
+
 ref=$(./build/harness --torture --mode=ref --noregalloc --shuffle --input=x 2>&1 |
     grep -a 'torture mode' | sed 's/.*status=[0-9]* //;s/ cb=.*//')
 tf=0

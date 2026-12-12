@@ -2,7 +2,8 @@
 
 Runs the real Dynarmic (from `eden/src/dynarmic`, with the PS4 changes compiled in under
 `DYNARMIC_PAGE_REUSE_TEST`) as an x86-64 Linux program and executes AArch64 test programs through it,
-with the same page table layout as the PS4 build. It found the register allocation bug behind the
+with the same page table layout as the PS4 build. `--mode=fastmem` uses an identity-mapped
+arena and the direct load/store path instead (so it rejects `--shuffle`). It found the register allocation bug behind the
 Clubhouse Games hang (test builds 00.09-00.11).
 
 - `build_dynarmic.sh`, `build_harness.sh`: build the library and the harness (x86-64 Linux, clang).

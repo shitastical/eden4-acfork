@@ -216,6 +216,14 @@ std::vector<Option> g_options = {
     {"output", "Video output",
      "Resolution sent to the TV. 1080p uses ~13 MiB more GPU memory; pair it with Docked.", "display",
      {{"720", "1280x720"}, {"1080", "1920x1080"}}},
+    {"gpusync", "GPU sync each frame",
+     "Diagnostic. 0 waits for the GPU to finish the frame before flipping, which makes the "
+     "gpu idle figure is the frame real GPU time; slower, so leave it at 1 unless measuring.", "display",
+     {{"1", "Queued flip (normal)"}, {"0", "Sync each frame"}}},
+    {"res", "Render scale",
+     "Internal resolution the GPU actually shades, upscaled to the video output. Lower is cheaper "
+     "per pixel; 0.5x can look soft and causes artifacts in some scenes.", "display",
+     {{"100", "Native (1x)"}, {"75", "0.75x"}, {"50", "0.5x"}}},
     {"player1_type", "Player 1 controller", "The Switch controller this PS4 controller acts as.", "controllers",
      CONTROLLER_TYPES},
     {"player2_type", "Player 2 controller", "The Switch controller this PS4 controller acts as.", "controllers",
@@ -239,6 +247,10 @@ std::vector<Option> g_options = {
     {"renderer", "Renderer",
      "Null draws nothing (CPU-only test).", "debug",
      {{"vulkan", "Vulkan"}, {"null", "Null"}}},
+    {"fastmem", "JIT fastmem",
+     "Alias guest RAM in a 16 GiB virtual arena so the JIT skips the page-table walk. Off falls "
+     "back to software page tables.", "debug",
+     {{"0", "Off"}, {"1", "On"}}},
     {"inline_memory", "JIT inline memory",
      "Diagnostics: Off sends every guest memory access through a slow callback.", "debug",
      {{"1", "On"}, {"0", "Off"}}},
@@ -345,11 +357,22 @@ void ApplyOptions() {
     Settings::values.use_docked_mode.SetValue(enabled("docked") ? Settings::ConsoleMode::Docked
                                                                 : Settings::ConsoleMode::Handheld);
     Common::PS4Diagnostics::output_1080 = std::string_view{OptionValue("output")} == "1080";
+    // Internal render scale. The guest still renders into the framebuffer size it asked for; this
+    // only changes the size of the images the emulator creates for those surfaces, so it is a pure
+    // GPU-cost knob (it cannot make the guest's own logic faster or slower). video_core.cpp calls
+    // UpdateRescalingInfo() at GPU creation, after this, so setting the setup here is enough.
+    const std::string_view render_scale = OptionValue("res");
+    Settings::values.resolution_setup.SetValue(
+        render_scale == "50"   ? Settings::ResolutionSetup::Res1_2X
+        : render_scale == "75" ? Settings::ResolutionSetup::Res3_4X
+                               : Settings::ResolutionSetup::Res1X);
+    Common::PS4Diagnostics::gpu_flips = std::string_view{OptionValue("gpusync")} != "0";
     Common::PS4Diagnostics::profiler = enabled("profile");
     Common::PS4Diagnostics::framelog = enabled("framelog");
     Settings::values.renderer_backend.SetValue(std::string_view{OptionValue("renderer")} == "null"
                                                    ? Settings::RendererBackend::Null
                                                    : Settings::RendererBackend::Vulkan);
+    Common::PS4Diagnostics::fastmem = enabled("fastmem");
     Common::PS4Diagnostics::inline_memory = enabled("inline_memory");
     Common::PS4Diagnostics::direct_table = enabled("direct_table");
     ps4_page_reuse = enabled("page_reuse");
@@ -712,11 +735,13 @@ void RunGame(const Game& game, OrbisFrontend::Controller& controller) {
         if (std::chrono::steady_clock::now() >= next_status) {
             LOG_INFO(Frontend,
                      "PS4 progress: composites={}, flips={}, audio buffers={}, pad={}, stage={}, "
-                     "overflow heap={} MiB, memory callbacks={}",
+                     "overflow heap={} MiB, memory callbacks={}, fastmem aliased={} MiB, holes={} MiB",
                      Common::PS4Diagnostics::composites.load(), Common::PS4Diagnostics::flips.load(),
                      Common::PS4Diagnostics::audio_buffers.load(), bool(controller.State().connected),
                      Common::PS4Diagnostics::stage.load(), ps4_heap_overflow_size() >> 20,
-                     Common::PS4Diagnostics::MemoryCallbackTotal());
+                     Common::PS4Diagnostics::MemoryCallbackTotal(),
+                     Common::PS4Diagnostics::fastmem_aliased_bytes.load() >> 20,
+                     Common::PS4Diagnostics::fastmem_holes_bytes.load() >> 20);
             Common::PS4Diagnostics::LogDirectMemory("heartbeat");
             const auto perf = system.GetAndResetPerfStats();
             if (Common::PS4Diagnostics::auto_speed.load() && perf.average_game_fps >= 12.0 &&
@@ -744,6 +769,58 @@ void RunGame(const Game& game, OrbisFrontend::Controller& controller) {
                      perf.average_game_fps, perf.emulation_speed * 100.0, perf.frametime * 1000.0,
                      static_cast<double>(wait_us) / 1000.0 * per_frame,
                      static_cast<double>(idle_us) / 1000.0 * per_frame, frames);
+            // The same frame split on the host side: draws issued, time the Vulkan worker spent
+            // inside RADV recording them, and time actually inside vkQueueSubmit. If recording
+            // holds the frame, the console is paying driver CPU per draw (a draw-count problem);
+            // if it is empty while frames are slow, the GPU is the wall (a pixel/shader problem).
+            const u64 draws = Common::PS4Diagnostics::draw_calls.exchange(0);
+            LOG_INFO(Frontend,
+                     "PS4 gpu path: {} draws ({:.0f}/frame), {:.1f} ms/frame recording, "
+                     "{:.1f} ms longest chunk, {:.1f} ms/frame submitting, {} submits ({:.1f} ms "
+                     "longest)",
+                     draws, static_cast<double>(draws) * per_frame,
+                     static_cast<double>(Common::PS4Diagnostics::record_us.exchange(0)) / 1000.0 *
+                         per_frame,
+                     static_cast<double>(Common::PS4Diagnostics::record_max_us.exchange(0)) / 1000.0,
+                     static_cast<double>(Common::PS4Diagnostics::submit_us.exchange(0)) / 1000.0 *
+                         per_frame,
+                     Common::PS4Diagnostics::submit_count.exchange(0),
+                     static_cast<double>(Common::PS4Diagnostics::submit_max_us.exchange(0)) /
+                         1000.0);
+            // Whether each submission carried an upload command buffer with real copies in it, and
+            // how much pass bookkeeping the frame does. An empty upload buffer is a second command
+            // buffer per submit for nothing; the pass figures say whether the ~6 ms of recording is
+            // draw state or pass boundaries.
+            LOG_INFO(Frontend,
+                     "PS4 submits: {} with upload work, {} empty; {:.0f} passes/frame, "
+                     "{:.0f} image barriers/frame",
+                     Common::PS4Diagnostics::upload_submits_with_work.exchange(0),
+                     Common::PS4Diagnostics::upload_submits_empty.exchange(0),
+                     static_cast<double>(Common::PS4Diagnostics::render_pass_ends.exchange(0)) *
+                         per_frame,
+                     static_cast<double>(Common::PS4Diagnostics::render_pass_barriers.exchange(0)) *
+                         per_frame);
+            // The same per-draw cost seen from the guest's side of the call. Compare with the
+            // recording figure above: if this holds the frame, the cost is our own draw path
+            // (state/cache sync, pipeline configuration) rather than RADV or the GPU.
+            {
+                const u64 hle_calls = Common::PS4Diagnostics::hle_draw_count.exchange(0);
+                const u64 hle_us = Common::PS4Diagnostics::hle_draw_us.exchange(0);
+                const u64 hle_max = Common::PS4Diagnostics::hle_draw_max_us.exchange(0);
+                const double per_call =
+                    hle_calls != 0 ? 1.0 / static_cast<double>(hle_calls) : 0.0;
+                LOG_INFO(Frontend,
+                         "PS4 gpu hle: {} guest draws, {:.1f} ms/frame in the draw call, "
+                         "{:.0f} us/draw, {:.1f} ms longest",
+                         hle_calls, static_cast<double>(hle_us) / 1000.0 * per_frame,
+                         static_cast<double>(hle_us) * per_call,
+                         static_cast<double>(hle_max) / 1000.0);
+            }
+            // Delivered emulated vblank rate. The guest cannot exceed a fraction of this, so a
+            // value well under 60/s means the vblank source is the limiter, while a healthy rate
+            // with a low frame rate means the guest is missing the deadlines it is handed.
+            LOG_INFO(Frontend, "PS4 vsync: {:.1f} vblanks/frame",
+                     static_cast<double>(Common::PS4Diagnostics::vsyncs.exchange(0)) * per_frame);
             // Guest blocking time in svcWaitSynchronization for the same window, by object class.
             // A frame that runs out of CPU has to be executing guest code; one whose threads park
             // here is waiting on each other or on a GPU fence instead.
@@ -772,6 +849,40 @@ void RunGame(const Game& game, OrbisFrontend::Controller& controller) {
                         slot.count = 0;
                         slot.max_us = 0;
                     }
+                    for (int i = 0; i < Common::PS4Diagnostics::kGuestWaitThreadSlots; i++) {
+                        auto& slot = Common::PS4Diagnostics::guest_thread_waits[i];
+                        if (slot.count == 0) {
+                            continue;
+                        }
+                        LOG_INFO(Frontend,
+                                 "PS4 guest waits:   thread 0x{:x} \"{}\" {} calls, {:.1f} ms "
+                                 "total, {:.1f} ms longest",
+                                 slot.id, slot.name, slot.count,
+                                 static_cast<double>(slot.us) / 1000.0,
+                                 static_cast<double>(slot.max_us) / 1000.0);
+                        slot = {};
+                    }
+                }
+            }
+            // Guest idle spent in svcSleepThread rather than in a wait. Same units as the line
+            // above so the two add up to the guest's total non-running time in the frame.
+            {
+                const u64 sleep_us = Common::PS4Diagnostics::guest_sleep_us.exchange(0);
+                const u64 sleep_calls = Common::PS4Diagnostics::guest_sleep_count.exchange(0);
+                LOG_INFO(Frontend,
+                         "PS4 guest sleep: {} sleeps, {:.1f} ms/frame in svcSleepThread",
+                         sleep_calls, static_cast<double>(sleep_us) / 1000.0 * per_frame);
+                for (int i = 0; i < Common::PS4Diagnostics::kGuestSleepThreadSlots; i++) {
+                    auto& slot = Common::PS4Diagnostics::guest_sleeps[i];
+                    if (slot.count == 0) {
+                        continue;
+                    }
+                    LOG_INFO(Frontend,
+                             "PS4 guest sleep:   thread 0x{:x} {} calls, {:.1f} ms total, "
+                             "{:.1f} ms longest",
+                             slot.id, slot.count, static_cast<double>(slot.us) / 1000.0,
+                             static_cast<double>(slot.max_us) / 1000.0);
+                    slot = {};
                 }
             }
             // Guest atomics for the same window. Each one is a host call into the exclusive monitor

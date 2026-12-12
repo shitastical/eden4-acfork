@@ -15,6 +15,10 @@
 #include <vector>
 #include <bit>
 #include <numeric>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include "common/cityhash.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
@@ -308,6 +312,12 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
 size_t GetTotalPipelineWorkers() {
     const size_t max_core_threads =
         std::max<size_t>(static_cast<size_t>(std::thread::hardware_concurrency()), 2ULL) - 1ULL;
+#ifdef __OPENORBIS__
+    // The desktop default is hardware_concurrency - 1, i.e. seven workers on this 8-CPU console.
+    // Three guest cores are the ones producing frames, so the default pool is capped; an explicit
+    // shader_workers value still overrides the pool in the constructor.
+    return std::min<size_t>(max_core_threads, 3);
+#endif
 #ifdef __ANDROID__
     const int configured = AndroidSettings::values.pipeline_worker_count.GetValue();
     const int clamped = std::clamp(configured, 2, 8);
@@ -1059,34 +1069,71 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
 void PipelineCache::SerializeVulkanPipelineCache(const std::filesystem::path& filename,
                                                  const vk::PipelineCache& pipeline_cache,
                                                  u32 cache_version) try {
-    std::ofstream file(filename, std::ios::binary);
-    file.exceptions(std::ifstream::failbit);
-    if (!file.is_open()) {
-        LOG_ERROR(Common_Filesystem, "Failed to open Vulkan driver pipeline cache file {}",
-                  Common::FS::PathToUTF8String(filename));
+    // Write a sibling temp file and rename it over the live cache only after the whole payload is
+    // on disk. A crash during the write leaves the previous cache intact instead of truncating the
+    // only copy, which is what turns the next launch into a cold-compile session.
+    std::filesystem::path temp_filename{filename};
+    temp_filename += ".tmp";
+    {
+        std::ofstream file(temp_filename, std::ios::binary | std::ios::trunc);
+        file.exceptions(std::ifstream::failbit);
+        if (!file.is_open()) {
+            LOG_ERROR(Common_Filesystem, "Failed to open Vulkan driver pipeline cache file {}",
+                      Common::FS::PathToUTF8String(temp_filename));
+            return;
+        }
+        file.write(VULKAN_CACHE_MAGIC_NUMBER.data(), VULKAN_CACHE_MAGIC_NUMBER.size())
+            .write(reinterpret_cast<const char*>(&cache_version), sizeof(cache_version));
+
+        size_t cache_size = 0;
+        std::vector<char> cache_data;
+        if (pipeline_cache) {
+            pipeline_cache.Read(&cache_size, nullptr);
+            cache_data.resize(cache_size);
+            pipeline_cache.Read(&cache_size, cache_data.data());
+        }
+        if (cache_size != 0) {
+            file.write(cache_data.data(), cache_size);
+        }
+        file.flush();
+    }
+#ifndef _WIN32
+    // Rename is atomic, but the payload must be durable first or a power loss can leave the new
+    // name pointing at unwritten data. Windows skips this; its replacement path is the fallback
+    // below and cannot be made atomic without ReplaceFile.
+    const int fd = ::open(temp_filename.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        ::fsync(fd);
+        ::close(fd);
+    }
+#endif
+
+    std::error_code error;
+    std::filesystem::rename(temp_filename, filename, error);
+    if (error) {
+        // Windows cannot replace an existing target with rename; remove the old file and retry
+        // once. The temp file is complete at this point, so this is the only non-atomic window.
+        std::error_code remove_error;
+        std::filesystem::remove(filename, remove_error);
+        error.clear();
+        std::filesystem::rename(temp_filename, filename, error);
+    }
+    if (error) {
+        LOG_ERROR(Common_Filesystem, "Failed to replace Vulkan driver pipeline cache {}: {}",
+                  Common::FS::PathToUTF8String(filename), error.message());
+        Common::FS::RemoveFile(temp_filename);
         return;
     }
-    file.write(VULKAN_CACHE_MAGIC_NUMBER.data(), VULKAN_CACHE_MAGIC_NUMBER.size())
-        .write(reinterpret_cast<const char*>(&cache_version), sizeof(cache_version));
-
-    size_t cache_size = 0;
-    std::vector<char> cache_data;
-    if (pipeline_cache) {
-        pipeline_cache.Read(&cache_size, nullptr);
-        cache_data.resize(cache_size);
-        pipeline_cache.Read(&cache_size, cache_data.data());
-    }
-    file.write(cache_data.data(), cache_size);
 
     LOG_INFO(Render_Vulkan, "Vulkan driver pipelines cached at: {}",
              Common::FS::PathToUTF8String(filename));
 
 } catch (const std::ios_base::failure& e) {
+    // Never delete the live cache on a failed write; it is the last known-good copy.
+    std::filesystem::path temp_filename{filename};
+    temp_filename += ".tmp";
+    Common::FS::RemoveFile(temp_filename);
     LOG_ERROR(Common_Filesystem, "{}", e.what());
-    if (!Common::FS::RemoveFile(filename)) {
-        LOG_ERROR(Common_Filesystem, "Failed to delete Vulkan driver pipeline cache file {}",
-                  Common::FS::PathToUTF8String(filename));
-    }
 }
 
 vk::PipelineCache PipelineCache::LoadVulkanPipelineCache(const std::filesystem::path& filename,

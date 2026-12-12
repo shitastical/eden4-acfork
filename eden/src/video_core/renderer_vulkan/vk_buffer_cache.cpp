@@ -10,6 +10,9 @@
 #include <span>
 #include <vector>
 
+#ifdef __OPENORBIS__
+#include "common/ps4_diagnostics.h"
+#endif
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 
@@ -469,6 +472,11 @@ void BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
     boost::container::small_vector<VkBufferCopy, 8> vk_copies(copies.size());
     std::ranges::transform(copies, vk_copies.begin(), MakeBufferCopy);
     if (src_buffer == staging_pool.StreamBuf() && can_reorder_upload) {
+#ifdef __OPENORBIS__
+        // This is the only producer of work for the upload command buffer, so it is also the only
+        // place that can tell the scheduler the buffer is worth submitting.
+        Common::PS4Diagnostics::NoteUploadWork();
+#endif
         scheduler.RecordWithUploadBuffer([src_buffer, dst_buffer, vk_copies](
                                              vk::CommandBuffer, vk::CommandBuffer upload_cmdbuf) {
             upload_cmdbuf.CopyBuffer(src_buffer, dst_buffer, vk_copies);

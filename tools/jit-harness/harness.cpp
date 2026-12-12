@@ -152,9 +152,26 @@ int main(int argc, char** argv) {
     ps4_regalloc_free_moves = regalloc && freemoves;
     ps4_regalloc_r13 = regalloc && r13;
 
+    if (mode == "fastmem" && shuffle) {
+        std::fprintf(stderr, "fastmem needs an identity guest mapping; drop --shuffle\n");
+        return 2;
+    }
     Env env;
-    void* want = hostlow ? reinterpret_cast<void*>(0x10000000ull) : nullptr;
-    void* m = mmap(want, MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (hostlow ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+    void* arena = nullptr;
+    void* m = nullptr;
+    if (mode == "fastmem") {
+        // Same shape as the PS4 16 GiB arena, scaled to cover the harness's 0x2000000000 base:
+        // a PROT_NONE reservation indexed directly by guest virtual address, with only the 64 MiB
+        // window actually mapped. Nothing is committed until the guest touches it.
+        constexpr u64 kFastmemArenaSize = 1ull << 39;
+        arena = mmap(nullptr, kFastmemArenaSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (arena == MAP_FAILED) { std::perror("mmap arena"); return 2; }
+        m = mmap(static_cast<u8*>(arena) + BASE, MEM_SIZE, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    } else {
+        void* want = hostlow ? reinterpret_cast<void*>(0x10000000ull) : nullptr;
+        m = mmap(want, MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (hostlow ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+    }
     if (m == MAP_FAILED) { std::perror("mmap"); return 2; }
     env.host = static_cast<u8*>(m);
 
@@ -222,6 +239,13 @@ int main(int argc, char** argv) {
         cfg.page_table = reinterpret_cast<void**>(table.dir.data());
         cfg.page_table_two_level_chunk_bits = 13;
         cfg.page_table_two_level_value_offset = 65536;
+    } else if (mode == "fastmem") {
+        cfg.page_table = reinterpret_cast<void**>(table.dir.data());
+        cfg.page_table_two_level_chunk_bits = 13;
+        cfg.page_table_two_level_value_offset = 65536;
+        cfg.fastmem_pointer = reinterpret_cast<std::uintptr_t>(arena);
+        cfg.fastmem_address_space_bits = 39;
+        cfg.silently_mirror_fastmem = false;
     }   // "ref": no page table, callbacks only
 
     env.tick_budget = tick_limit;

@@ -131,6 +131,12 @@
 #    elif defined(__managarm__)
 #        define CTX_PC (mctx.__pollution(gregs)[REG_RIP])
 #        define CTX_SP (mctx.__pollution(gregs)[REG_RSP])
+#    elif defined(__OPENORBIS__)
+// The PS4 mcontext is the musl x86_64 layout: a gregset whose slot 16 is REG_RIP and 15 is REG_RSP.
+// Indexing the raw words keeps this working whether or not the sysroot exposes the REG_* enums,
+// and the fastmem handler only ever needs to read RIP and write RIP/SP.
+#        define CTX_PC (reinterpret_cast<unsigned long long*>(&mctx)[16])
+#        define CTX_SP (reinterpret_cast<unsigned long long*>(&mctx)[15])
 #    else
 #        error "unknown platform"
 #    endif

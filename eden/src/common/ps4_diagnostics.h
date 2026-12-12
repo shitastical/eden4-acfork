@@ -17,6 +17,23 @@ extern "C" int EdenQueryDirectMemory(off_t, off_t, size_t, off_t*, size_t*)
     asm("sceKernelAvailableDirectMemorySize");
 
 namespace Common::PS4Diagnostics {
+// ps4.ini "fastmem=1": alias the guest's direct-memory pages into a 16 GiB virtual arena and let
+// the JIT replace its two-level page table walk with one base+offset access. The alias is a second
+// mapping of the same physical pages, so it costs address space, not RAM. Off by default until a
+// full console run proves the alias; turning it off restores software page tables without a rebuild.
+inline std::atomic<bool> fastmem{false};
+// Set by the startup alias probe (HostMemory::Impl::Init) and cleared by any mapping failure.
+// fastmem=1 with this false falls back to software page tables, so the switch cannot cause the
+// stale-read hang on a kernel that refuses 4 KiB direct-memory aliases.
+inline std::atomic<bool> fastmem_usable{true};
+// Bytes the arena currently exposes as aliases, and bytes it had to withdraw because a 4 KiB
+// mapping could not be expressed inside one 16 KiB direct-memory group. The heartbeat prints both,
+// so a run states how much of the guest is really on the direct path instead of guessing.
+inline std::atomic<u64> fastmem_aliased_bytes{};
+inline std::atomic<u64> fastmem_holes_bytes{};
+// ps4.ini gpusync=0: flip only after WaitIdle, which turns gpu_idle_us into the frame's
+// real GPU time. Diagnostic only; the default path queues the flip behind submitted work.
+inline bool gpu_flips{true};
 // ps4.ini "inline_memory=0": use Dynarmic's memory callbacks instead of the inline page table walk.
 inline std::atomic<bool> inline_memory{true};
 // ps4.ini "direct_table=0": the inline walk decodes the packed entries instead of the direct values.
@@ -78,6 +95,46 @@ inline std::atomic<u64> audio_buffers{};
 // "guest CPU" and "graphics" without a profiler running.
 inline std::atomic<u64> buffer_wait_us{};
 inline std::atomic<u64> gpu_idle_us{};
+// The same split one level deeper, because buffer_wait/gpu_idle were both 0 in the airport while the
+// frame took 44 ms: the GPU thread only hands work over, so a frame's host cost lands on the Vulkan
+// worker inside RADV. record_us is the worker executing the recorded vkCmd* calls (draws, binds,
+// barriers), submit_us is vkQueueSubmit/vkQueueSubmit2 alone, and draw_calls sizes the frame.
+inline std::atomic<u64> record_us{};
+inline std::atomic<u64> record_max_us{};
+inline std::atomic<u64> submit_us{};
+inline std::atomic<u64> submit_max_us{};
+inline std::atomic<u64> submit_count{};
+inline std::atomic<u64> draw_calls{};
+// Time the guest-facing draw call spends on the calling thread: state update, descriptor and buffer
+// cache sync, pipeline binding, and the recording handoff. The frame costs a constant ~0.46 ms per
+// draw in both uncapped scenes while record_us (the worker running the recorded vkCmd* calls) is only
+// 34-63 us of it, so the remaining per-draw cost has to live somewhere. This splits it.
+inline std::atomic<u64> hle_draw_us{};
+inline std::atomic<u64> hle_draw_max_us{};
+inline std::atomic<u64> hle_draw_count{};
+inline void NoteHleDraw(u64 us) {
+    hle_draw_count.fetch_add(1, std::memory_order_relaxed);
+    hle_draw_us.fetch_add(us, std::memory_order_relaxed);
+    u64 previous = hle_draw_max_us.load(std::memory_order_relaxed);
+    while (us > previous &&
+           !hle_draw_max_us.compare_exchange_weak(previous, us, std::memory_order_relaxed)) {
+    }
+}
+inline void NoteSubmit(u64 us) {
+    submit_count.fetch_add(1, std::memory_order_relaxed);
+    submit_us.fetch_add(us, std::memory_order_relaxed);
+    u64 previous = submit_max_us.load(std::memory_order_relaxed);
+    while (us > previous &&
+           !submit_max_us.compare_exchange_weak(previous, us, std::memory_order_relaxed)) {
+    }
+}
+inline void NoteRecord(u64 us) {
+    record_us.fetch_add(us, std::memory_order_relaxed);
+    u64 previous = record_max_us.load(std::memory_order_relaxed);
+    while (us > previous &&
+           !record_max_us.compare_exchange_weak(previous, us, std::memory_order_relaxed)) {
+    }
+}
 // Guest atomics per window (dynarmic's exclusive monitor, see ps4_count_exclusive): LDXR, STXR and
 // the STXR that lost its reservation. Every one of them is a host call into the monitor plus a guest
 // memory access shared by the three cores, so the rate sizes that part of a slow frame.
@@ -123,6 +180,13 @@ struct GuestWaitSlot {
 inline std::atomic<u64> guest_wait_us{};
 inline std::atomic<u64> guest_wait_count{};
 inline GuestWaitSlot guest_waits[kGuestWaitSlots]{};
+// Emulated 60 Hz vblank, signalled to the guest by Service::VI::Conductor::ProcessVsync. The
+// guest's frame rate can only be a fraction of this, so measuring it separates "we deliver vblanks
+// too slowly" from "the guest misses the deadline it is given".
+inline std::atomic<u64> vsyncs{};
+inline void NoteVsync() {
+    vsyncs.fetch_add(1, std::memory_order_relaxed);
+}
 inline std::atomic_flag guest_wait_lock = ATOMIC_FLAG_INIT;
 inline void NoteGuestWait(u64 us, const char* name) {
     guest_wait_us.fetch_add(us, std::memory_order_relaxed);
@@ -162,6 +226,117 @@ inline void NoteGuestWait(u64 us, const char* name) {
     free_slot->max_us = us;
     guest_wait_lock.clear(std::memory_order_release);
 }
+
+// The histogram above says *what* a slow frame waits for; this says *whose* frame it is. A guest
+// thread that only exists to feed audio can park for most of a frame without costing anything, so
+// without this split a blocking audio thread is indistinguishable from a main thread that is
+// actually gating the frame.
+constexpr int kGuestWaitThreadSlots = 6;
+struct GuestWaitThreadSlot {
+    u64 id{};
+    char name[48]{};
+    u64 us{};
+    u64 count{};
+    u64 max_us{};
+};
+inline GuestWaitThreadSlot guest_thread_waits[kGuestWaitThreadSlots]{};
+inline void NoteGuestWaitThread(u64 us, u64 thread_id, const char* name) {
+    if (us < 2000) {
+        return;  // sub-2 ms parks cannot be a frame limiter
+    }
+    while (guest_wait_lock.test_and_set(std::memory_order_acquire)) {
+    }
+    GuestWaitThreadSlot* slot = nullptr;
+    for (int i = 0; i < kGuestWaitThreadSlots; i++) {
+        if (guest_thread_waits[i].id == thread_id) {
+            slot = &guest_thread_waits[i];
+            break;
+        }
+        if (guest_thread_waits[i].id == 0 && slot == nullptr) {
+            slot = &guest_thread_waits[i];
+        }
+    }
+    if (slot == nullptr) {
+        slot = &guest_thread_waits[0];
+        for (int i = 1; i < kGuestWaitThreadSlots; i++) {
+            if (guest_thread_waits[i].us < slot->us) {
+                slot = &guest_thread_waits[i];
+            }
+        }
+        slot->us = 0;
+        slot->count = 0;
+        slot->max_us = 0;
+    }
+    slot->id = thread_id;
+    if (name != nullptr) {
+        std::strncpy(slot->name, name, sizeof(slot->name) - 1);
+        slot->name[sizeof(slot->name) - 1] = '\0';
+    }
+    slot->us += us;
+    slot->count++;
+    slot->max_us = std::max(slot->max_us, us);
+    guest_wait_lock.clear(std::memory_order_release);
+}
+
+// svcSleepThread is guest idle too, but it never enters the wait histogram above (and a poll loop
+// sleeps in short steps, so a 2 ms floor would hide it entirely). Its own histogram keeps the two
+// guest idle paths apart: a frame that is 40 ms of sleep looks exactly like 40 ms of guest CPU from
+// the renderer's side, and they need opposite fixes.
+constexpr int kGuestSleepThreadSlots = 6;
+inline GuestWaitThreadSlot guest_sleeps[kGuestSleepThreadSlots]{};
+inline std::atomic<u64> guest_sleep_us{};
+inline std::atomic<u64> guest_sleep_count{};
+inline void NoteGuestSleep(u64 us, u64 thread_id) {
+    guest_sleep_us.fetch_add(us, std::memory_order_relaxed);
+    guest_sleep_count.fetch_add(1, std::memory_order_relaxed);
+    if (us < 200) {
+        return;  // yields and sub-200 us ticks; the totals above still include them
+    }
+    while (guest_wait_lock.test_and_set(std::memory_order_acquire)) {
+    }
+    GuestWaitThreadSlot* slot = nullptr;
+    for (int i = 0; i < kGuestSleepThreadSlots; i++) {
+        if (guest_sleeps[i].id == thread_id) {
+            slot = &guest_sleeps[i];
+            break;
+        }
+        if (guest_sleeps[i].id == 0 && slot == nullptr) {
+            slot = &guest_sleeps[i];
+        }
+    }
+    if (slot == nullptr) {
+        slot = &guest_sleeps[0];
+        for (int i = 1; i < kGuestSleepThreadSlots; i++) {
+            if (guest_sleeps[i].us < slot->us) {
+                slot = &guest_sleeps[i];
+            }
+        }
+        slot->us = 0;
+        slot->count = 0;
+        slot->max_us = 0;
+    }
+    slot->id = thread_id;
+    slot->us += us;
+    slot->count++;
+    slot->max_us = std::max(slot->max_us, us);
+    guest_wait_lock.clear(std::memory_order_release);
+}
+
+// Buffer copies pushed onto the upload command buffer ahead of the frame. The scheduler submits
+// that buffer only when one was recorded, so these two counters let the log prove the skip fires
+// rather than assuming it does.
+inline std::atomic<bool> upload_work_pending{};
+inline std::atomic<u64> upload_submits_with_work{};
+inline std::atomic<u64> upload_submits_empty{};
+inline void NoteUploadWork() {
+    upload_work_pending.store(true, std::memory_order_relaxed);
+}
+
+// Render pass accounting for the same window. Recording is ~6 ms of a 45 ms frame; these say
+// whether the pass boundaries are where it goes, since every pass costs a begin/end plus one image
+// barrier per attachment at each end.
+inline std::atomic<u64> render_pass_ends{};
+inline std::atomic<u64> render_pass_barriers{};
 
 inline void Reset() {
     composites = 0;

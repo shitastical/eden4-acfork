@@ -258,11 +258,25 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         config.fastmem_pointer = page_table->fastmem_arena ?
             std::optional<uintptr_t>{reinterpret_cast<uintptr_t>(page_table->fastmem_arena)} :
             std::nullopt;
+#ifdef __OPENORBIS__
+        // The arena is 16 GiB and is indexed by guest virtual address; mappings above it keep
+        // using the checked page-table path instead of indexing outside the reservation.
+        config.fastmem_address_space_bits = 34;
+#else
         config.fastmem_address_space_bits = std::uint32_t(address_space_bits);
+#endif
         config.silently_mirror_fastmem = false;
 
+#ifdef __OPENORBIS__
+        // Fastmem exclusives need a recompile when their first access faults. Keep them on the
+        // already-measured exclusive-monitor path until the alias has survived a full game run;
+        // ordinary loads and stores still use the arena.
+        config.fastmem_exclusive_access = false;
+        config.recompile_on_exclusive_fastmem_failure = false;
+#else
         config.fastmem_exclusive_access = config.fastmem_pointer != std::nullopt;
         config.recompile_on_exclusive_fastmem_failure = true;
+#endif
 
         if (reinterpret_cast<u64>(m_system.DeviceMemory().buffer.BackingBasePointer() +
             Kernel::Board::Nintendo::Nx::KSystemControl::Init::GetIntendedMemorySize()) < (1ULL << 39)) {
@@ -418,7 +432,12 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     case Settings::CpuAccuracy::Auto:
         config.unsafe_optimizations = true;
         config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_UnfuseFMA;
+#ifndef __OPENORBIS__
+        // The PS4 arena is 16 GiB (34 bits). Widening this to 64 removes the bound check, so a
+        // guest address above the reservation would index outside it instead of faulting back to
+        // the checked path.
         config.fastmem_address_space_bits = 64;
+#endif
         config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
 #ifdef __OPENORBIS__
         // Both settings default to true but only the explicit Unsafe path reads them, so Auto
